@@ -3,6 +3,7 @@ const elementName = 'wiki-page'
 import {state, goto} from '../system/core.mjs'
 import {getUser, userPermissions} from '../system/user.mjs'
 import api from '../system/api.mjs'
+import {canonicalWikiPageId} from '../system/page-id.mjs'
 
 const template = document.createElement('template')
 template.innerHTML = `
@@ -117,9 +118,10 @@ class Element extends HTMLElement {
       }
       const revision = state().query?.revision
       const query = revision ? `?revision=${encodeURIComponent(revision)}` : ''
-      const page = await api.get(`wiki/${encodeURIComponent(match[1])}${query}`)
+      const pageId = canonicalWikiPageId(match[1], currentUser?.id)
+      const page = await api.get(`wiki/${encodeURIComponent(pageId)}${query}`)
       this.currentPage = page
-      this.currentId = match[1]
+      this.currentId = pageId
       title.textContent = page.title || page.id
       status.textContent = page.exists ? '' : 'This Wiki page does not exist yet.'
       this.shadowRoot.getElementById('edit').hidden = !this.canModifyPage(page) || !!page.revisionId

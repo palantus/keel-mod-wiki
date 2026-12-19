@@ -1,10 +1,24 @@
 schema_version: 1
 id: wiki
 menu:
+  - title: Me
+    items:
+      - title: Personal Wiki
+        path: /wiki/index-private
+        permission: wiki.edit
   - title: Wiki
     items:
       - title: Index
         path: /wiki
+        hideWhenSignedIn: true
+      - title: Public
+        path: /wiki/index-public
+        permission: wiki.read
+      - title: Setup
+        path: /wiki/setup
+        permission: wiki.setup
+      - title: Shared
+        path: /wiki/index-shared
         permission: wiki.read
       - title: Search
         path: /wiki-search
