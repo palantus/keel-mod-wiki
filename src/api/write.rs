@@ -1,0 +1,396 @@
+use axum::{
+    Extension, Json, Router,
+    extract::{DefaultBodyLimit, Path, State},
+    http::StatusCode,
+    response::Response,
+    routing::{delete, patch, post},
+};
+use keel_core::{AppState, AuthenticatedUser};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::Row;
+
+use super::{api_error, can_write, id_to_title, normalize_page_id, render_body, unavailable};
+
+const MAX_PAGE_BODY_BYTES: usize = 1_000_000;
+
+pub(super) fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/wiki/{id}", patch(save_page).delete(delete_page))
+        .route("/wiki/{id}/", patch(save_page).delete(delete_page))
+        .route("/wiki/{id}/tags/{tag}", post(add_tag).delete(remove_tag))
+        .route("/wiki/{id}/tags/{tag}/", post(add_tag).delete(remove_tag))
+        .route("/wiki/{id}/revisions", delete(clear_revisions))
+        .route("/wiki/{id}/revisions/", delete(clear_revisions))
+        .layer(DefaultBodyLimit::max(MAX_PAGE_BODY_BYTES + 16 * 1024))
+}
+
+#[derive(Deserialize)]
+struct WritePageRequest {
+    title: Option<String>,
+    body: Option<String>,
+    tags: Option<Value>,
+    access: Option<String>,
+    acl: Option<Value>,
+}
+
+async fn save_page(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Path(path_id): Path<String>,
+    Json(request): Json<WritePageRequest>,
+) -> Result<Json<Value>, Response> {
+    let id = normalize_page_id(&path_id);
+    if id.is_empty() || id.len() > 255 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "Invalid Wiki page id"));
+    }
+    if request.acl.is_some() {
+        return Err(api_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "Custom Wiki ACL updates are not supported yet",
+        ));
+    }
+    if request
+        .body
+        .as_ref()
+        .is_some_and(|body| body.len() > MAX_PAGE_BODY_BYTES)
+    {
+        return Err(api_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Wiki page body is too large",
+        ));
+    }
+    if request
+        .title
+        .as_ref()
+        .is_some_and(|title| title.len() > 512)
+    {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Wiki page title is too long",
+        ));
+    }
+    if request
+        .access
+        .as_deref()
+        .is_some_and(|access| !matches!(access, "private" | "shared" | "public"))
+    {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Invalid Wiki access mode",
+        ));
+    }
+    let submitted_tags = parse_tags(request.tags.as_ref())?;
+
+    let mut transaction = state.pool.begin().await.map_err(|_| unavailable())?;
+    let current = sqlx::query(
+        "SELECT title, body, tags, owner_id, author_id, read_access, write_access \
+         FROM wiki_pages WHERE id = $1 FOR UPDATE",
+    )
+    .bind(&id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|_| unavailable())?;
+
+    let (title, body, tags, read_access, write_access, owner_data) = if let Some(row) = current {
+        let owner_id: Option<String> = row.try_get("owner_id").map_err(|_| unavailable())?;
+        let write_access: String = row.try_get("write_access").map_err(|_| unavailable())?;
+        if !can_write(&user, owner_id.as_deref(), &write_access) {
+            return Err(api_error(StatusCode::FORBIDDEN, "Wiki page access denied"));
+        }
+        let old_body: String = row.try_get("body").map_err(|_| unavailable())?;
+        if request
+            .body
+            .as_ref()
+            .is_some_and(|new_body| new_body != &old_body)
+        {
+            sqlx::query(
+                "INSERT INTO wiki_revisions \
+                 (page_id, title, body, tags, read_access, write_access, author_id) \
+                 SELECT id, title, body, tags, read_access, write_access, author_id \
+                 FROM wiki_pages WHERE id = $1",
+            )
+            .bind(&id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|_| unavailable())?;
+        }
+        let old_title: String = row.try_get("title").map_err(|_| unavailable())?;
+        let title = request.title.unwrap_or(old_title);
+        let body = request.body.unwrap_or(old_body);
+        let mut tags: Vec<String> = row.try_get("tags").map_err(|_| unavailable())?;
+        if let Some(new_tags) = submitted_tags {
+            tags.retain(|tag| !tag.starts_with("user-"));
+            tags.extend(new_tags);
+            tags.sort();
+            tags.dedup();
+        }
+        let read_access: String = row.try_get("read_access").map_err(|_| unavailable())?;
+        let (read_access, write_access) = request
+            .access
+            .map_or((read_access, write_access), |access| {
+                (access, "private".to_owned())
+            });
+        let author_id = Some(user.id.clone());
+        let owner_id = owner_id.or_else(|| Some(user.id.clone()));
+        (
+            title,
+            body,
+            tags,
+            read_access,
+            write_access,
+            (owner_id, author_id),
+        )
+    } else {
+        if user.id == "guest"
+            || !user
+                .permissions
+                .iter()
+                .any(|permission| permission == "wiki.create" || permission == "admin")
+        {
+            return Err(api_error(
+                StatusCode::FORBIDDEN,
+                "Only users with wiki.create permission can create pages",
+            ));
+        }
+        let title = request.title.unwrap_or_default();
+        let body = request.body.unwrap_or_default();
+        let tags = submitted_tags.unwrap_or_default();
+        let (read_access, write_access) = request.access.map_or_else(
+            || ("shared".to_owned(), "shared".to_owned()),
+            |access| (access, "private".to_owned()),
+        );
+        (
+            title,
+            body,
+            tags,
+            read_access,
+            write_access,
+            (Some(user.id.clone()), Some(user.id.clone())),
+        )
+    };
+
+    let (owner_id, author_id) = owner_data;
+    let result = sqlx::query(
+        "INSERT INTO wiki_pages \
+         (id, title, body, tags, owner_id, author_id, read_access, write_access, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now()) \
+         ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title, body = EXCLUDED.body, \
+         tags = EXCLUDED.tags, owner_id = EXCLUDED.owner_id, author_id = EXCLUDED.author_id, \
+         read_access = EXCLUDED.read_access, write_access = EXCLUDED.write_access, updated_at = now() \
+         WHERE wiki_pages.owner_id IS NOT DISTINCT FROM EXCLUDED.owner_id",
+    )
+    .bind(&id)
+    .bind(&title)
+    .bind(&body)
+    .bind(&tags)
+    .bind(owner_id)
+    .bind(author_id)
+    .bind(&read_access)
+    .bind(&write_access)
+    .execute(&mut *transaction)
+    .await
+    .map_err(|_| unavailable())?;
+    if result.rows_affected() == 0 {
+        return Err(api_error(StatusCode::CONFLICT, "Wiki page already exists"));
+    }
+    transaction.commit().await.map_err(|_| unavailable())?;
+
+    let title = if title.is_empty() {
+        id_to_title(&id)
+    } else {
+        title
+    };
+    Ok(Json(json!({
+        "id": id,
+        "title": title,
+        "body": body,
+        "html": render_body(&body)
+    })))
+}
+
+fn parse_tags(value: Option<&Value>) -> Result<Option<Vec<String>>, Response> {
+    let Some(value) = value else { return Ok(None) };
+    let values = match value {
+        Value::String(value) => value.split(',').map(str::to_owned).collect::<Vec<_>>(),
+        Value::Array(values) => values
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "Wiki tags must be strings"))
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        _ => return Err(api_error(StatusCode::BAD_REQUEST, "Invalid Wiki tags")),
+    };
+    if values.len() > 100 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "Too many Wiki tags"));
+    }
+    let mut tags = Vec::new();
+    for value in values {
+        let tag = value.trim().to_lowercase();
+        if tag.is_empty() {
+            continue;
+        }
+        if tag.len() > 100
+            || !tag
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return Err(api_error(StatusCode::BAD_REQUEST, "Invalid Wiki tag"));
+        }
+        let tag = if tag.starts_with("user-") {
+            tag
+        } else {
+            format!("user-{tag}")
+        };
+        tags.push(tag);
+    }
+    tags.sort();
+    tags.dedup();
+    Ok(Some(tags))
+}
+
+async fn delete_page(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Path(path_id): Path<String>,
+) -> Result<Json<bool>, Response> {
+    if user.id == "guest" {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "Sign in to delete Wiki pages",
+        ));
+    }
+    let id = normalize_page_id(&path_id);
+    let row = sqlx::query("SELECT owner_id, write_access FROM wiki_pages WHERE id = $1")
+        .bind(&id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(|_| unavailable())?;
+    let Some(row) = row else {
+        return Ok(Json(true));
+    };
+    let owner_id: Option<String> = row.try_get("owner_id").map_err(|_| unavailable())?;
+    let write_access: String = row.try_get("write_access").map_err(|_| unavailable())?;
+    if !can_write(&user, owner_id.as_deref(), &write_access) {
+        return Err(api_error(StatusCode::FORBIDDEN, "Wiki page access denied"));
+    }
+    sqlx::query("DELETE FROM wiki_pages WHERE id = $1")
+        .bind(id)
+        .execute(&state.pool)
+        .await
+        .map_err(|_| unavailable())?;
+    Ok(Json(true))
+}
+
+async fn add_tag(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Path((path_id, path_tag)): Path<(String, String)>,
+) -> Result<Json<Value>, Response> {
+    update_tag(state, user, path_id, path_tag, true).await
+}
+
+async fn remove_tag(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Path((path_id, path_tag)): Path<(String, String)>,
+) -> Result<Json<Value>, Response> {
+    update_tag(state, user, path_id, path_tag, false).await
+}
+
+async fn update_tag(
+    state: AppState,
+    user: AuthenticatedUser,
+    path_id: String,
+    path_tag: String,
+    add: bool,
+) -> Result<Json<Value>, Response> {
+    let id = normalize_page_id(&path_id);
+    let tag = path_tag.trim().to_lowercase();
+    if tag.is_empty()
+        || tag.len() > 100
+        || !tag
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err(api_error(StatusCode::BAD_REQUEST, "Invalid Wiki tag"));
+    }
+    let tag = if tag.starts_with("user-") {
+        tag
+    } else {
+        format!("user-{tag}")
+    };
+    let row = sqlx::query("SELECT owner_id, write_access FROM wiki_pages WHERE id = $1")
+        .bind(&id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(|_| unavailable())?;
+    let Some(row) = row else {
+        return Err(api_error(StatusCode::NOT_FOUND, "Wiki page does not exist"));
+    };
+    let owner_id: Option<String> = row.try_get("owner_id").map_err(|_| unavailable())?;
+    let write_access: String = row.try_get("write_access").map_err(|_| unavailable())?;
+    if !can_write(&user, owner_id.as_deref(), &write_access) {
+        return Err(api_error(StatusCode::FORBIDDEN, "Wiki page access denied"));
+    }
+    if add {
+        sqlx::query(
+            "UPDATE wiki_pages SET tags = CASE WHEN $2 = ANY(tags) THEN tags ELSE array_append(tags, $2) END, updated_at = now() WHERE id = $1",
+        )
+        .bind(id)
+        .bind(tag)
+        .execute(&state.pool)
+        .await
+        .map_err(|_| unavailable())?;
+    } else {
+        sqlx::query(
+            "UPDATE wiki_pages SET tags = array_remove(tags, $2), updated_at = now() WHERE id = $1",
+        )
+        .bind(id)
+        .bind(tag)
+        .execute(&state.pool)
+        .await
+        .map_err(|_| unavailable())?;
+    }
+    Ok(Json(json!({"success": true})))
+}
+
+async fn clear_revisions(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Path(path_id): Path<String>,
+) -> Result<Json<Value>, Response> {
+    let id = normalize_page_id(&path_id);
+    let row = sqlx::query("SELECT owner_id, write_access FROM wiki_pages WHERE id = $1")
+        .bind(&id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(|_| unavailable())?;
+    let Some(row) = row else {
+        return Err(api_error(StatusCode::NOT_FOUND, "Page doesn't exist"));
+    };
+    let owner_id: Option<String> = row.try_get("owner_id").map_err(|_| unavailable())?;
+    let write_access: String = row.try_get("write_access").map_err(|_| unavailable())?;
+    if !can_write(&user, owner_id.as_deref(), &write_access) {
+        return Err(api_error(StatusCode::FORBIDDEN, "Wiki page access denied"));
+    }
+    let is_admin = user
+        .permissions
+        .iter()
+        .any(|permission| permission == "admin");
+    if owner_id.as_deref() != Some(user.id.as_str()) && !is_admin {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "Only the page owner can clear revisions",
+        ));
+    }
+    sqlx::query("DELETE FROM wiki_revisions WHERE page_id = $1")
+        .bind(id)
+        .execute(&state.pool)
+        .await
+        .map_err(|_| unavailable())?;
+    Ok(Json(json!({"success": true})))
+}

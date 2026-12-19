@@ -1,0 +1,28 @@
+use keel_core::{DataTypeDefinition, ModuleDefinition};
+use std::sync::LazyLock;
+
+mod api;
+
+pub const MANIFEST_YAML: &str = include_str!("../keel.mod.yaml");
+
+static MIGRATOR: LazyLock<sqlx::migrate::Migrator> = LazyLock::new(|| {
+    let mut migrator = sqlx::migrate!("./migrations");
+    migrator.dangerous_set_table_name("_sqlx_wiki_migrations");
+    migrator
+});
+
+/// Register Wiki routes, persistence and browser assets with a site package.
+pub fn module_definition() -> ModuleDefinition {
+    ModuleDefinition::new("wiki", MANIFEST_YAML, api::open_routes(), None)
+        .with_permission_routes("wiki.read", api::read_routes())
+        .with_permission_routes("wiki.edit", api::write_routes())
+        .with_permission_routes("wiki.setup", api::setup_routes())
+        .with_data_type(
+            DataTypeDefinition::new("wiki", "Wiki page", "wiki", "id", "title")
+                .with_ui_path("wiki")
+                .with_permission("wiki.read")
+                .with_default_acl("r:shared;w:shared"),
+        )
+        .with_migrations(&MIGRATOR)
+        .with_web_assets(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("www"))
+}

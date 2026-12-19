@@ -1,0 +1,23 @@
+schema_version: 1
+id: wiki
+menu:
+  - title: Wiki
+    items:
+      - title: Index
+        path: /wiki
+        permission: wiki.read
+      - title: Search
+        path: /wiki-search
+        permission: wiki.read
+routes:
+  - path: /wiki
+    page: ../pages/wiki.mjs
+    public_access: true
+  - regexp: ^/wiki/([a-zA-Z0-9-]+)
+    page: ../pages/wiki.mjs
+    public_access: true
+  - path: /wiki-search
+    page: ../pages/wiki-search.mjs
+    public_access: true
+  - path: /wiki/setup
+    page: ../pages/wiki-setup.mjs
