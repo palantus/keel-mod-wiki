@@ -3,6 +3,9 @@ id: wiki
 menu:
   - title: Me
     items:
+      - title: Documents
+        path: /wiki-docs
+        permission: wiki.edit
       - title: Personal Wiki
         path: /wiki/index-private
         permission: wiki.edit
@@ -34,5 +37,7 @@ routes:
   - path: /wiki-search
     page: ../pages/wiki-search.mjs
     public_access: true
+  - path: /wiki-docs
+    page: ../pages/wiki-docs.mjs
   - path: /wiki/setup
     page: ../pages/wiki-setup.mjs
