@@ -96,17 +96,19 @@ pub async fn import_legacy_user_documents(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-    let found_users = sqlx::query_scalar::<_, String>("SELECT id FROM users WHERE id = ANY($1)")
-        .bind(&required_users)
-        .fetch_all(pool)
-        .await?;
+    let mut transaction = pool.begin().await?;
+    let found_users =
+        sqlx::query_scalar::<_, String>("SELECT id FROM users WHERE id = ANY($1) FOR KEY SHARE")
+            .bind(&required_users)
+            .fetch_all(&mut *transaction)
+            .await?;
     if found_users.len() != required_users.len() {
+        transaction.rollback().await?;
         return Err(LegacyWikiDocumentImportError::MissingUsers {
             count: required_users.len() - found_users.len(),
         });
     }
 
-    let mut transaction = pool.begin().await?;
     let mut report = LegacyWikiDocumentImportReport::default();
     for (index, prepared) in prepared.iter().enumerate() {
         let document = prepared.document;

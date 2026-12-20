@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use bson::Bson;
@@ -224,5 +224,97 @@ async fn imports_private_user_documents_idempotently_and_preserves_page_state() 
         !missing_owner_page_exists,
         "missing users must fail before writes"
     );
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; set TEST_DATABASE_URL and run with --ignored"]
+async fn missing_user_check_is_atomic_with_document_insert() {
+    let database_url = env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL must be set");
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url)
+        .await
+        .expect("test database must be available");
+    let modules = [module_definition()];
+    run_migrations_with_modules(&pool, &modules, &["wiki".to_owned()])
+        .await
+        .expect("Core and Wiki migrations");
+
+    let suffix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock is after the Unix epoch")
+        .as_nanos();
+    let owner_id = format!("legacy-racing-owner-{suffix}");
+    let author_id = format!("legacy-racing-author-{suffix}");
+    let page_id = format!("legacy-racing-doc-{suffix}");
+    sqlx::query("INSERT INTO users (id, name) VALUES ($1, $1), ($2, $2)")
+        .bind(&owner_id)
+        .bind(&author_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let snapshot = synthetic_snapshot(&page_id, &owner_id, &author_id);
+    let document = extract_legacy_user_documents(&snapshot).unwrap().remove(0);
+    let application_name = format!("wiki_doc_race_{suffix}");
+    let importer_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&database_url)
+        .await
+        .expect("importer test connection must be available");
+    sqlx::query_scalar::<_, String>("SELECT set_config('application_name', $1, false)")
+        .bind(&application_name)
+        .fetch_one(&importer_pool)
+        .await
+        .unwrap();
+
+    let mut deletion = pool.begin().await.unwrap();
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(&owner_id)
+        .execute(&mut *deletion)
+        .await
+        .unwrap();
+
+    let import_task =
+        tokio::spawn(
+            async move { import_legacy_user_documents(&importer_pool, &[document]).await },
+        );
+    let reached_lock_wait = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                 WHERE application_name = $1 AND state = 'active' AND wait_event_type = 'Lock')",
+            )
+            .bind(&application_name)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    if reached_lock_wait.is_err() {
+        deletion.rollback().await.unwrap();
+        import_task.abort();
+        panic!("document import did not wait on the concurrent user deletion");
+    }
+
+    deletion.commit().await.unwrap();
+    let result = import_task.await.unwrap();
+    assert!(matches!(
+        result,
+        Err(LegacyWikiDocumentImportError::MissingUsers { count: 1 })
+    ));
+    let page_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM wiki_pages WHERE id = $1)")
+            .bind(&page_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!page_exists, "missing user must prevent the page insert");
     pool.close().await;
 }
