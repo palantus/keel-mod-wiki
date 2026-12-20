@@ -1,0 +1,228 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use bson::Bson;
+use keel_core::{
+    LegacyEntityStorageRelation, LegacyEntityStorageSnapshot, run_migrations_with_modules,
+};
+use keel_mod_wiki::{
+    LegacyWikiDocumentImportError, extract_legacy_user_documents, import_legacy_user_documents,
+    module_definition,
+};
+use sqlx::{Row, postgres::PgPoolOptions};
+
+fn synthetic_snapshot(
+    page_id: &str,
+    owner_id: &str,
+    author_id: &str,
+) -> LegacyEntityStorageSnapshot {
+    let mut snapshot = LegacyEntityStorageSnapshot::default();
+    snapshot.tags.insert(
+        1,
+        BTreeSet::from([
+            "wiki".to_owned(),
+            "user-doc".to_owned(),
+            "user-guide".to_owned(),
+        ]),
+    );
+    snapshot.properties.insert(
+        1,
+        BTreeMap::from([
+            (
+                "acl".to_owned(),
+                Bson::String("r:private;w:private".to_owned()),
+            ),
+            (
+                "body".to_owned(),
+                Bson::String("A **formatted** paragraph".to_owned()),
+            ),
+            (
+                "created".to_owned(),
+                Bson::String("2026-03-04T05:06:07.890".to_owned()),
+            ),
+            (
+                "html".to_owned(),
+                Bson::String("<p>derived legacy html</p>".to_owned()),
+            ),
+            ("id".to_owned(), Bson::String(page_id.to_owned())),
+            (
+                "modified".to_owned(),
+                Bson::String("2026-03-05T06:07:08.901".to_owned()),
+            ),
+            ("title".to_owned(), Bson::String("Legacy doc".to_owned())),
+        ]),
+    );
+    for (storage_id, id) in [(10, owner_id), (11, author_id)] {
+        snapshot
+            .tags
+            .insert(storage_id, BTreeSet::from(["user".to_owned()]));
+        snapshot.properties.insert(
+            storage_id,
+            BTreeMap::from([("id".to_owned(), Bson::String(id.to_owned()))]),
+        );
+    }
+    snapshot.relations.insert(LegacyEntityStorageRelation {
+        source_id: 1,
+        target_id: 10,
+        relation: "owner".to_owned(),
+    });
+    snapshot.relations.insert(LegacyEntityStorageRelation {
+        source_id: 1,
+        target_id: 11,
+        relation: "author".to_owned(),
+    });
+    snapshot
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; set TEST_DATABASE_URL and run with --ignored"]
+async fn imports_private_user_documents_idempotently_and_preserves_page_state() {
+    let database_url = env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL must be set");
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url)
+        .await
+        .expect("test database must be available");
+    let modules = [module_definition()];
+    run_migrations_with_modules(&pool, &modules, &["wiki".to_owned()])
+        .await
+        .expect("Core and Wiki migrations");
+
+    let suffix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock is after the Unix epoch")
+        .as_nanos();
+    let page_id = format!("legacy-doc-{suffix}");
+    let owner_id = format!("legacy-owner-{suffix}");
+    let author_id = format!("legacy-author-{suffix}");
+    sqlx::query(
+        "INSERT INTO users (id, name) VALUES ($1, $1), ($2, $2) \
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(&owner_id)
+    .bind(&author_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let snapshot = synthetic_snapshot(&page_id, &owner_id, &author_id);
+    let documents = extract_legacy_user_documents(&snapshot).unwrap();
+    let first = import_legacy_user_documents(&pool, &documents)
+        .await
+        .unwrap();
+    assert_eq!((first.inserted, first.unchanged), (1, 0));
+    let second = import_legacy_user_documents(&pool, &documents)
+        .await
+        .unwrap();
+    assert_eq!((second.inserted, second.unchanged), (0, 1));
+
+    let row = sqlx::query(
+        "SELECT title, body, tags, owner_id, author_id, read_access, write_access, \
+         to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS') AS created, \
+         to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS') AS modified \
+         FROM wiki_pages WHERE id = $1",
+    )
+    .bind(&page_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(row.try_get::<String, _>("title").unwrap(), "Legacy doc");
+    assert_eq!(
+        row.try_get::<String, _>("body").unwrap(),
+        "A **formatted** paragraph"
+    );
+    assert_eq!(
+        row.try_get::<Vec<String>, _>("tags").unwrap(),
+        ["user-doc", "user-guide"]
+    );
+    assert_eq!(
+        row.try_get::<Option<String>, _>("owner_id")
+            .unwrap()
+            .as_deref(),
+        Some(owner_id.as_str())
+    );
+    assert_eq!(
+        row.try_get::<Option<String>, _>("author_id")
+            .unwrap()
+            .as_deref(),
+        Some(author_id.as_str())
+    );
+    assert_eq!(row.try_get::<String, _>("read_access").unwrap(), "private");
+    assert_eq!(row.try_get::<String, _>("write_access").unwrap(), "private");
+    assert_eq!(
+        row.try_get::<String, _>("created").unwrap(),
+        "2026-03-04T05:06:07.890"
+    );
+    assert_eq!(
+        row.try_get::<String, _>("modified").unwrap(),
+        "2026-03-05T06:07:08.901"
+    );
+
+    let new_page_id = format!("legacy-new-{suffix}");
+    let conflict_page_id = format!("legacy-conflict-{suffix}");
+    let new_snapshot = synthetic_snapshot(&new_page_id, &owner_id, &author_id);
+    let new_document = extract_legacy_user_documents(&new_snapshot)
+        .unwrap()
+        .remove(0);
+    let conflict_snapshot = synthetic_snapshot(&conflict_page_id, &owner_id, &author_id);
+    let conflict_document = extract_legacy_user_documents(&conflict_snapshot)
+        .unwrap()
+        .remove(0);
+    sqlx::query(
+        "INSERT INTO wiki_pages \
+         (id, title, body, tags, owner_id, author_id, read_access, write_access, created_at, updated_at) \
+         VALUES ($1, 'Existing target page', 'Existing target body', ARRAY['user-doc', 'user-guide'], \
+                 $2, $3, 'private', 'private', '2026-03-04T05:06:07.890Z', '2026-03-05T06:07:08.901Z')",
+    )
+    .bind(&conflict_page_id)
+    .bind(&owner_id)
+    .bind(&author_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let conflict = import_legacy_user_documents(&pool, &[new_document, conflict_document]).await;
+    assert!(matches!(
+        conflict,
+        Err(LegacyWikiDocumentImportError::Conflict { index: 2 })
+    ));
+    let new_page_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM wiki_pages WHERE id = $1)")
+            .bind(&new_page_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!new_page_exists, "earlier batch insert must roll back");
+    let existing_title: String = sqlx::query_scalar("SELECT title FROM wiki_pages WHERE id = $1")
+        .bind(&conflict_page_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(existing_title, "Existing target page");
+
+    let missing_owner_id = format!("legacy-missing-owner-{suffix}");
+    let missing_owner_page_id = format!("legacy-missing-owner-doc-{suffix}");
+    let missing_owner_snapshot =
+        synthetic_snapshot(&missing_owner_page_id, &missing_owner_id, &author_id);
+    let missing_owner_document = extract_legacy_user_documents(&missing_owner_snapshot)
+        .unwrap()
+        .remove(0);
+    let missing_owner = import_legacy_user_documents(&pool, &[missing_owner_document]).await;
+    assert!(matches!(
+        missing_owner,
+        Err(LegacyWikiDocumentImportError::MissingUsers { count: 1 })
+    ));
+    let missing_owner_page_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM wiki_pages WHERE id = $1)")
+            .bind(&missing_owner_page_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        !missing_owner_page_exists,
+        "missing users must fail before writes"
+    );
+    pool.close().await;
+}

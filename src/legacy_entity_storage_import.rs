@@ -3,6 +3,12 @@ use std::collections::BTreeSet;
 use bson::Bson;
 use keel_core::LegacyEntityStorageSnapshot;
 
+mod db;
+pub use db::{
+    LegacyWikiDocumentImportError, LegacyWikiDocumentImportReport, import_legacy_user_documents,
+    validate_legacy_user_documents,
+};
+
 const ALLOWED_PROPERTIES: &[&str] = &["acl", "body", "created", "html", "id", "modified", "title"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +39,17 @@ pub fn extract_legacy_user_documents(
     for (storage_id, source_tags) in &snapshot.tags {
         if !source_tags.contains("user-doc") {
             continue;
+        }
+        if !source_tags.contains("wiki") {
+            return Err(invalid(*storage_id, "tag"));
+        }
+
+        if snapshot
+            .history
+            .get(storage_id)
+            .is_some_and(|entries| !entries.is_empty())
+        {
+            return Err(invalid(*storage_id, "history"));
         }
 
         let properties = snapshot
@@ -65,9 +82,10 @@ pub fn extract_legacy_user_documents(
         }
 
         if snapshot.relations.iter().any(|relation| {
-            relation.source_id == *storage_id
-                && relation.relation != "owner"
-                && relation.relation != "author"
+            relation.target_id == *storage_id
+                || (relation.source_id == *storage_id
+                    && relation.relation != "owner"
+                    && relation.relation != "author")
         }) {
             return Err(invalid(*storage_id, "relation"));
         }

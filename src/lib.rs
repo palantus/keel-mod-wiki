@@ -4,7 +4,10 @@ use std::sync::LazyLock;
 mod api;
 mod legacy_entity_storage_import;
 
-pub use legacy_entity_storage_import::{LegacyWikiDocumentSnapshot, extract_legacy_user_documents};
+pub use legacy_entity_storage_import::{
+    LegacyWikiDocumentImportError, LegacyWikiDocumentImportReport, LegacyWikiDocumentSnapshot,
+    extract_legacy_user_documents, import_legacy_user_documents, validate_legacy_user_documents,
+};
 
 pub const MANIFEST_YAML: &str = include_str!("../keel.mod.yaml");
 
