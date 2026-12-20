@@ -20,9 +20,6 @@ menu:
       - title: Shared
         path: /wiki/index-shared
         permission: wiki.read
-      - title: Search
-        path: /wiki-search
-        permission: wiki.read
 routes:
   - path: /wiki
     page: ../pages/wiki.mjs
