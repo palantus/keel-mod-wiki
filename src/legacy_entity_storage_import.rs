@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use bson::Bson;
-use keel_core::LegacyEntityStorageSnapshot;
+use keel_core::{LegacyEntityStorageRelation, LegacyEntityStorageSnapshot};
 
 mod db;
 pub use db::{
@@ -23,6 +23,104 @@ pub struct LegacyWikiDocumentSnapshot {
     pub write_access: String,
     pub created: String,
     pub modified: String,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LegacyWikiSetupNoopReport {
+    pub global_setup_records: usize,
+    pub user_setup_records: usize,
+}
+
+/// Count only Wiki setup records whose state has no API-visible payload.
+///
+/// The legacy setup models serialize to empty objects and ignore PATCH bodies.
+/// Their tag-only/global or single-user-relation shapes are therefore reported
+/// as response-equivalent no-ops, not imported database rows.
+pub fn inspect_legacy_wiki_setup_noops(
+    snapshot: &LegacyEntityStorageSnapshot,
+) -> Result<LegacyWikiSetupNoopReport, String> {
+    let mut report = LegacyWikiSetupNoopReport::default();
+    let mut user_setup_ids = BTreeSet::new();
+
+    for (storage_id, tags) in &snapshot.tags {
+        let is_global_setup = tags.contains("wikisetup");
+        let is_user_setup = tags.contains("mywikisetup");
+        if !is_global_setup && !is_user_setup {
+            continue;
+        }
+        if is_global_setup == is_user_setup || tags.len() != 1 {
+            return Err(invalid_setup(*storage_id, "tag"));
+        }
+        if snapshot
+            .properties
+            .get(storage_id)
+            .is_some_and(|properties| !properties.is_empty())
+        {
+            return Err(invalid_setup(*storage_id, "properties"));
+        }
+        if snapshot
+            .history
+            .get(storage_id)
+            .is_some_and(|entries| !entries.is_empty())
+        {
+            return Err(invalid_setup(*storage_id, "history"));
+        }
+        if snapshot.blobs.contains(storage_id) {
+            return Err(invalid_setup(*storage_id, "blob"));
+        }
+
+        let incoming = snapshot
+            .relations
+            .iter()
+            .filter(|relation| relation.target_id == *storage_id)
+            .collect::<Vec<&LegacyEntityStorageRelation>>();
+        let outgoing = snapshot
+            .relations
+            .iter()
+            .filter(|relation| relation.source_id == *storage_id)
+            .collect::<Vec<&LegacyEntityStorageRelation>>();
+
+        if is_global_setup {
+            if !incoming.is_empty() || !outgoing.is_empty() {
+                return Err(invalid_setup(*storage_id, "relation"));
+            }
+            report.global_setup_records += 1;
+            if report.global_setup_records > 1 {
+                return Err(invalid_setup(*storage_id, "duplicate global setup"));
+            }
+            continue;
+        }
+
+        if !incoming.is_empty() || outgoing.len() != 1 {
+            return Err(invalid_setup(*storage_id, "relation"));
+        }
+        let relation = outgoing[0];
+        if relation.relation != "user"
+            || !snapshot
+                .tags
+                .get(&relation.target_id)
+                .is_some_and(|user_tags| user_tags.contains("user"))
+        {
+            return Err(invalid_setup(*storage_id, "relation"));
+        }
+        let user_id = snapshot
+            .properties
+            .get(&relation.target_id)
+            .and_then(|properties| properties.get("id"))
+            .and_then(Bson::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| invalid_setup(*storage_id, "relation"))?;
+        if !user_setup_ids.insert(user_id.to_owned()) {
+            return Err(invalid_setup(*storage_id, "duplicate user setup"));
+        }
+        report.user_setup_records += 1;
+    }
+
+    Ok(report)
+}
+
+fn invalid_setup(storage_id: u64, field: &str) -> String {
+    format!("legacy Wiki setup record {storage_id} has invalid {field}")
 }
 
 /// Extract simple legacy Wiki page shapes supported by the importer.

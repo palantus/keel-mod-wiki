@@ -9,8 +9,8 @@ use keel_core::{
     run_migrations_with_modules,
 };
 use keel_mod_wiki::{
-    extract_legacy_wiki_pages, import_legacy_wiki_pages, module_definition,
-    validate_legacy_wiki_pages,
+    LegacyWikiSetupNoopReport, extract_legacy_wiki_pages, import_legacy_wiki_pages,
+    inspect_legacy_wiki_setup_noops, module_definition, validate_legacy_wiki_pages,
 };
 use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
 
@@ -79,6 +79,16 @@ async fn imports_simple_wiki_pages_from_both_supplied_entity_storage_copies() {
                 .unwrap_or_else(|error| panic!("{name} Core extraction failed: {error}"));
         let documents = extract_legacy_wiki_pages(&storage)
             .unwrap_or_else(|error| panic!("{name} Wiki extraction failed: {error}"));
+        let setup_noops = inspect_legacy_wiki_setup_noops(&storage)
+            .unwrap_or_else(|error| panic!("{name} Wiki setup inspection failed: {error}"));
+        assert_eq!(
+            setup_noops,
+            LegacyWikiSetupNoopReport {
+                global_setup_records: 1,
+                user_setup_records: 0,
+            },
+            "{name} response-equivalent setup no-ops"
+        );
         assert_eq!(documents.len(), expected_documents, "{name} document count");
         validate_legacy_wiki_pages(&documents)
             .unwrap_or_else(|error| panic!("{name} Wiki validation failed: {error}"));

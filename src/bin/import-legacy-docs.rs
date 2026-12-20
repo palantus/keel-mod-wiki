@@ -2,8 +2,8 @@ use std::{env, error::Error, io};
 
 use keel_core::{read_legacy_entity_storage_directory, run_migrations_with_modules};
 use keel_mod_wiki::{
-    extract_legacy_wiki_pages, import_legacy_wiki_pages, module_definition,
-    validate_legacy_wiki_pages,
+    extract_legacy_wiki_pages, import_legacy_wiki_pages, inspect_legacy_wiki_setup_noops,
+    module_definition, validate_legacy_wiki_pages,
 };
 use sqlx::postgres::PgPoolOptions;
 
@@ -43,6 +43,7 @@ async fn import_source(source: &str) -> Result<(), Box<dyn Error>> {
         .count();
     let documents = extract_legacy_wiki_pages(&snapshot)?;
     validate_legacy_wiki_pages(&documents)?;
+    let setup_noops = inspect_legacy_wiki_setup_noops(&snapshot)?;
 
     let database_url =
         env::var("DATABASE_URL").map_err(|_| io::Error::other("DATABASE_URL must be set"))?;
@@ -58,11 +59,15 @@ async fn import_source(source: &str) -> Result<(), Box<dyn Error>> {
         println!("source_file={} records={}", file.file_name, file.records);
     }
     println!(
-        "legacy Wiki page import: candidates={} imported={} unchanged={}",
-        candidate_records, report.inserted, report.unchanged
+        "legacy Wiki import: candidates={} imported={} unchanged={} empty_wikisetup_noop={} empty_mywikisetup_noop={}",
+        candidate_records,
+        report.inserted,
+        report.unchanged,
+        setup_noops.global_setup_records,
+        setup_noops.user_setup_records
     );
     println!(
-        "only simple private/private and shared/shared Wiki page ACLs were imported; other source entities, relationships, histories, and blob payloads remain unmigrated"
+        "only simple private/private and shared/shared Wiki page ACLs were imported; empty setup records were counted as response-equivalent no-ops but their storage/relations were not copied; other source entities, relationships, histories, and blob payloads remain unmigrated"
     );
     pool.close().await;
     Ok(())
