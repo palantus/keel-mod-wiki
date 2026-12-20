@@ -2,8 +2,8 @@ use std::{env, error::Error, io};
 
 use keel_core::{read_legacy_entity_storage_directory, run_migrations_with_modules};
 use keel_mod_wiki::{
-    extract_legacy_user_documents, import_legacy_user_documents, module_definition,
-    validate_legacy_user_documents,
+    extract_legacy_wiki_pages, import_legacy_wiki_pages, module_definition,
+    validate_legacy_wiki_pages,
 };
 use sqlx::postgres::PgPoolOptions;
 
@@ -39,10 +39,10 @@ async fn import_source(source: &str) -> Result<(), Box<dyn Error>> {
     let candidate_records = snapshot
         .tags
         .values()
-        .filter(|tags| tags.contains("user-doc"))
+        .filter(|tags| tags.contains("wiki"))
         .count();
-    let documents = extract_legacy_user_documents(&snapshot)?;
-    validate_legacy_user_documents(&documents)?;
+    let documents = extract_legacy_wiki_pages(&snapshot)?;
+    validate_legacy_wiki_pages(&documents)?;
 
     let database_url =
         env::var("DATABASE_URL").map_err(|_| io::Error::other("DATABASE_URL must be set"))?;
@@ -52,17 +52,17 @@ async fn import_source(source: &str) -> Result<(), Box<dyn Error>> {
         .await?;
     let modules = [module_definition()];
     run_migrations_with_modules(&pool, &modules, &["wiki".to_owned()]).await?;
-    let report = import_legacy_user_documents(&pool, &documents).await?;
+    let report = import_legacy_wiki_pages(&pool, &documents).await?;
 
     for file in &source_report.files {
         println!("source_file={} records={}", file.file_name, file.records);
     }
     println!(
-        "legacy Wiki user-doc import: candidates={} imported={} unchanged={}",
+        "legacy Wiki page import: candidates={} imported={} unchanged={}",
         candidate_records, report.inserted, report.unchanged
     );
     println!(
-        "only supported private user-doc records were imported; other source entities, relationships, histories, and blob payloads remain unmigrated"
+        "only simple private/private and shared/shared Wiki page ACLs were imported; other source entities, relationships, histories, and blob payloads remain unmigrated"
     );
     pool.close().await;
     Ok(())

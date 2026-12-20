@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use bson::Bson;
 use keel_core::{LegacyEntityStorageRelation, LegacyEntityStorageSnapshot};
-use keel_mod_wiki::extract_legacy_user_documents;
+use keel_mod_wiki::extract_legacy_wiki_pages;
 
 fn document_snapshot() -> LegacyEntityStorageSnapshot {
     let mut snapshot = LegacyEntityStorageSnapshot::default();
@@ -61,13 +61,13 @@ fn rejects_unmapped_relations_pointing_to_a_user_document() {
         relation: "references".to_owned(),
     });
 
-    let error = extract_legacy_user_documents(&snapshot)
+    let error = extract_legacy_wiki_pages(&snapshot)
         .expect_err("unmapped inbound relationships must not be silently discarded");
     assert!(error.contains("relation"));
 }
 
 #[test]
-fn rejects_user_doc_tags_without_a_wiki_entity_tag() {
+fn ignores_user_doc_tags_without_a_wiki_entity_tag() {
     let mut snapshot = document_snapshot();
     snapshot
         .tags
@@ -75,7 +75,7 @@ fn rejects_user_doc_tags_without_a_wiki_entity_tag() {
         .expect("document tags exist")
         .remove("wiki");
 
-    let error = extract_legacy_user_documents(&snapshot)
-        .expect_err("user-doc is a user tag and does not establish a Wiki page");
-    assert!(error.contains("tag"));
+    let pages = extract_legacy_wiki_pages(&snapshot)
+        .expect("non-Wiki user tags are outside the Wiki importer");
+    assert!(pages.is_empty());
 }

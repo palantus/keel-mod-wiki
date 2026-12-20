@@ -66,7 +66,7 @@ struct PreparedDocument<'a> {
 }
 
 /// Validate a complete batch without connecting to or changing PostgreSQL.
-pub fn validate_legacy_user_documents(
+pub fn validate_legacy_wiki_pages(
     documents: &[LegacyWikiDocumentSnapshot],
 ) -> Result<(), LegacyWikiDocumentImportError> {
     prepare_documents(documents).map(|_| ())
@@ -76,7 +76,7 @@ pub fn validate_legacy_user_documents(
 ///
 /// Existing pages are accepted only when every imported field matches; changed
 /// records fail the transaction instead of overwriting newer target data.
-pub async fn import_legacy_user_documents(
+pub async fn import_legacy_wiki_pages(
     pool: &PgPool,
     documents: &[LegacyWikiDocumentSnapshot],
 ) -> Result<LegacyWikiDocumentImportReport, LegacyWikiDocumentImportError> {
@@ -201,7 +201,13 @@ fn prepare_documents(
         if document.owner_id.is_empty() || document.author_id.is_empty() {
             return Err(invalid(index, "owner or author"));
         }
-        if document.read_access != "private" || document.write_access != "private" {
+        if !matches!(
+            (
+                document.read_access.as_str(),
+                document.write_access.as_str()
+            ),
+            ("private", "private") | ("shared", "shared")
+        ) {
             return Err(invalid(index, "access"));
         }
         if document.tags.len() > 100 {

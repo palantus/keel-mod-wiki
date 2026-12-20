@@ -6,7 +6,7 @@ mod legacy_entity_storage_import;
 
 pub use legacy_entity_storage_import::{
     LegacyWikiDocumentImportError, LegacyWikiDocumentImportReport, LegacyWikiDocumentSnapshot,
-    extract_legacy_user_documents, import_legacy_user_documents, validate_legacy_user_documents,
+    extract_legacy_wiki_pages, import_legacy_wiki_pages, validate_legacy_wiki_pages,
 };
 
 pub const MANIFEST_YAML: &str = include_str!("../keel.mod.yaml");

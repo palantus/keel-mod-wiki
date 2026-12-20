@@ -4,7 +4,7 @@ use bson::Bson;
 use keel_core::{
     LegacyEntityStorageHistoryEntry, LegacyEntityStorageRelation, LegacyEntityStorageSnapshot,
 };
-use keel_mod_wiki::extract_legacy_user_documents;
+use keel_mod_wiki::extract_legacy_wiki_pages;
 
 fn document_snapshot_with_history() -> LegacyEntityStorageSnapshot {
     let mut snapshot = LegacyEntityStorageSnapshot::default();
@@ -69,7 +69,7 @@ fn document_snapshot_with_history() -> LegacyEntityStorageSnapshot {
 #[test]
 fn rejects_user_documents_with_unmapped_history() {
     let snapshot = document_snapshot_with_history();
-    let error = extract_legacy_user_documents(&snapshot)
+    let error = extract_legacy_wiki_pages(&snapshot)
         .expect_err("documents with unmapped revision history must not be silently imported");
     assert!(error.contains("history"));
 }

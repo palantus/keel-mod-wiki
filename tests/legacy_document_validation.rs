@@ -1,5 +1,5 @@
 use keel_mod_wiki::{
-    LegacyWikiDocumentImportError, LegacyWikiDocumentSnapshot, validate_legacy_user_documents,
+    LegacyWikiDocumentImportError, LegacyWikiDocumentSnapshot, validate_legacy_wiki_pages,
 };
 
 fn document() -> LegacyWikiDocumentSnapshot {
@@ -19,7 +19,7 @@ fn document() -> LegacyWikiDocumentSnapshot {
 
 #[test]
 fn validates_legacy_documents_without_database_access() {
-    assert!(validate_legacy_user_documents(&[document()]).is_ok());
+    assert!(validate_legacy_wiki_pages(&[document()]).is_ok());
 }
 
 #[test]
@@ -27,7 +27,7 @@ fn rejects_impossible_legacy_document_timestamp_before_database_work() {
     let mut invalid = document();
     invalid.created = "2024-02-30T12:00:00.000".to_owned();
     assert!(matches!(
-        validate_legacy_user_documents(&[invalid]),
+        validate_legacy_wiki_pages(&[invalid]),
         Err(LegacyWikiDocumentImportError::InvalidSnapshot {
             field: "created",
             ..

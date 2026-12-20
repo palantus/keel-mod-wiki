@@ -5,8 +5,8 @@ use keel_core::LegacyEntityStorageSnapshot;
 
 mod db;
 pub use db::{
-    LegacyWikiDocumentImportError, LegacyWikiDocumentImportReport, import_legacy_user_documents,
-    validate_legacy_user_documents,
+    LegacyWikiDocumentImportError, LegacyWikiDocumentImportReport, import_legacy_wiki_pages,
+    validate_legacy_wiki_pages,
 };
 
 const ALLOWED_PROPERTIES: &[&str] = &["acl", "body", "created", "html", "id", "modified", "title"];
@@ -25,23 +25,20 @@ pub struct LegacyWikiDocumentSnapshot {
     pub modified: String,
 }
 
-/// Extract the currently supported legacy `user-doc` record shape.
+/// Extract simple legacy Wiki page shapes supported by the importer.
 ///
 /// This deliberately keeps the legacy Markdown body and does not import the
 /// derived legacy HTML. Unsupported properties, tags, relations, and ACLs fail
 /// closed rather than being silently discarded.
-pub fn extract_legacy_user_documents(
+pub fn extract_legacy_wiki_pages(
     snapshot: &LegacyEntityStorageSnapshot,
 ) -> Result<Vec<LegacyWikiDocumentSnapshot>, String> {
     let mut documents = Vec::new();
     let mut page_ids = BTreeSet::new();
 
     for (storage_id, source_tags) in &snapshot.tags {
-        if !source_tags.contains("user-doc") {
-            continue;
-        }
         if !source_tags.contains("wiki") {
-            return Err(invalid(*storage_id, "tag"));
+            continue;
         }
 
         if snapshot
@@ -100,9 +97,11 @@ pub fn extract_legacy_user_documents(
         }
 
         let acl = string_property(snapshot, *storage_id, "acl")?;
-        if acl != "r:private;w:private" {
-            return Err(invalid(*storage_id, "acl"));
-        }
+        let (read_access, write_access) = match acl {
+            "r:private;w:private" => ("private", "private"),
+            "r:shared;w:shared" => ("shared", "shared"),
+            _ => return Err(invalid(*storage_id, "acl")),
+        };
 
         let mut tags = source_tags
             .iter()
@@ -110,6 +109,14 @@ pub fn extract_legacy_user_documents(
             .map(str::to_owned)
             .collect::<Vec<_>>();
         tags.sort();
+        let created = string_property(snapshot, *storage_id, "created")?.to_owned();
+        let modified = match properties.get("modified") {
+            Some(Bson::String(value)) => value.clone(),
+            Some(_) => return Err(invalid(*storage_id, "modified")),
+            // Legacy Page.initNew writes `created`; later page edits write
+            // `modified`. A missing value therefore maps to the creation time.
+            None => created.clone(),
+        };
 
         documents.push(LegacyWikiDocumentSnapshot {
             id: id.to_owned(),
@@ -118,10 +125,10 @@ pub fn extract_legacy_user_documents(
             tags,
             owner_id: related_user_id(snapshot, *storage_id, "owner")?,
             author_id: related_user_id(snapshot, *storage_id, "author")?,
-            read_access: "private".to_owned(),
-            write_access: "private".to_owned(),
-            created: string_property(snapshot, *storage_id, "created")?.to_owned(),
-            modified: string_property(snapshot, *storage_id, "modified")?.to_owned(),
+            read_access: read_access.to_owned(),
+            write_access: write_access.to_owned(),
+            created,
+            modified,
         });
     }
 
@@ -173,5 +180,5 @@ fn string_property<'a>(
 }
 
 fn invalid(storage_id: u64, field: &str) -> String {
-    format!("legacy user-doc {storage_id} has invalid {field}")
+    format!("legacy Wiki page {storage_id} has invalid {field}")
 }

@@ -9,7 +9,7 @@ use keel_core::{
     LegacyEntityStorageRelation, LegacyEntityStorageSnapshot, run_migrations_with_modules,
 };
 use keel_mod_wiki::{
-    LegacyWikiDocumentImportError, extract_legacy_user_documents, import_legacy_user_documents,
+    LegacyWikiDocumentImportError, extract_legacy_wiki_pages, import_legacy_wiki_pages,
     module_definition,
 };
 use sqlx::{Row, postgres::PgPoolOptions};
@@ -109,14 +109,10 @@ async fn imports_private_user_documents_idempotently_and_preserves_page_state() 
     .unwrap();
 
     let snapshot = synthetic_snapshot(&page_id, &owner_id, &author_id);
-    let documents = extract_legacy_user_documents(&snapshot).unwrap();
-    let first = import_legacy_user_documents(&pool, &documents)
-        .await
-        .unwrap();
+    let documents = extract_legacy_wiki_pages(&snapshot).unwrap();
+    let first = import_legacy_wiki_pages(&pool, &documents).await.unwrap();
     assert_eq!((first.inserted, first.unchanged), (1, 0));
-    let second = import_legacy_user_documents(&pool, &documents)
-        .await
-        .unwrap();
+    let second = import_legacy_wiki_pages(&pool, &documents).await.unwrap();
     assert_eq!((second.inserted, second.unchanged), (0, 1));
 
     let row = sqlx::query(
@@ -164,11 +160,9 @@ async fn imports_private_user_documents_idempotently_and_preserves_page_state() 
     let new_page_id = format!("legacy-new-{suffix}");
     let conflict_page_id = format!("legacy-conflict-{suffix}");
     let new_snapshot = synthetic_snapshot(&new_page_id, &owner_id, &author_id);
-    let new_document = extract_legacy_user_documents(&new_snapshot)
-        .unwrap()
-        .remove(0);
+    let new_document = extract_legacy_wiki_pages(&new_snapshot).unwrap().remove(0);
     let conflict_snapshot = synthetic_snapshot(&conflict_page_id, &owner_id, &author_id);
-    let conflict_document = extract_legacy_user_documents(&conflict_snapshot)
+    let conflict_document = extract_legacy_wiki_pages(&conflict_snapshot)
         .unwrap()
         .remove(0);
     sqlx::query(
@@ -183,7 +177,7 @@ async fn imports_private_user_documents_idempotently_and_preserves_page_state() 
     .execute(&pool)
     .await
     .unwrap();
-    let conflict = import_legacy_user_documents(&pool, &[new_document, conflict_document]).await;
+    let conflict = import_legacy_wiki_pages(&pool, &[new_document, conflict_document]).await;
     assert!(matches!(
         conflict,
         Err(LegacyWikiDocumentImportError::Conflict { index: 2 })
@@ -206,10 +200,10 @@ async fn imports_private_user_documents_idempotently_and_preserves_page_state() 
     let missing_owner_page_id = format!("legacy-missing-owner-doc-{suffix}");
     let missing_owner_snapshot =
         synthetic_snapshot(&missing_owner_page_id, &missing_owner_id, &author_id);
-    let missing_owner_document = extract_legacy_user_documents(&missing_owner_snapshot)
+    let missing_owner_document = extract_legacy_wiki_pages(&missing_owner_snapshot)
         .unwrap()
         .remove(0);
-    let missing_owner = import_legacy_user_documents(&pool, &[missing_owner_document]).await;
+    let missing_owner = import_legacy_wiki_pages(&pool, &[missing_owner_document]).await;
     assert!(matches!(
         missing_owner,
         Err(LegacyWikiDocumentImportError::MissingUsers { count: 1 })
@@ -256,7 +250,7 @@ async fn missing_user_check_is_atomic_with_document_insert() {
         .unwrap();
 
     let snapshot = synthetic_snapshot(&page_id, &owner_id, &author_id);
-    let document = extract_legacy_user_documents(&snapshot).unwrap().remove(0);
+    let document = extract_legacy_wiki_pages(&snapshot).unwrap().remove(0);
     let application_name = format!("wiki_doc_race_{suffix}");
     let importer_pool = PgPoolOptions::new()
         .max_connections(1)
@@ -277,9 +271,7 @@ async fn missing_user_check_is_atomic_with_document_insert() {
         .unwrap();
 
     let import_task =
-        tokio::spawn(
-            async move { import_legacy_user_documents(&importer_pool, &[document]).await },
-        );
+        tokio::spawn(async move { import_legacy_wiki_pages(&importer_pool, &[document]).await });
     let reached_lock_wait = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let waiting: bool = sqlx::query_scalar(
