@@ -10,15 +10,19 @@ menu:
     items:
       - title: Index
         path: /wiki
+        public: true
         hideWhenSignedIn: true
       - title: Public
         path: /wiki/index-public
+        public: true
         permission: wiki.read
       - title: Setup
         path: /wiki/setup
+        public: true
         permission: wiki.setup
       - title: Shared
         path: /wiki/index-shared
+        public: true
         permission: wiki.read
 routes:
   - path: /wiki
