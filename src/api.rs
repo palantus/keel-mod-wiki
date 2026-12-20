@@ -496,7 +496,7 @@ async fn ensure_private_index_page(
     Ok(true)
 }
 
-fn normalize_page_id(value: &str) -> String {
+pub(crate) fn normalize_page_id(value: &str) -> String {
     let trimmed = value.trim();
     let lower = trimmed.to_lowercase();
     let replaced = lower.replace('/', "-");

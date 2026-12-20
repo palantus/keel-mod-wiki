@@ -1661,6 +1661,7 @@ name = "keel-mod-wiki"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "bson",
  "keel-core",
  "serde",
  "serde_json",
