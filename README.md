@@ -1,0 +1,22 @@
+# Wiki module
+
+The Wiki module owns Wiki page metadata and content, page access rules, search/title lookup, tags, and revision-related workflows. Rust handlers and persistence are under `src/`, schema changes under `migrations/`, and browser assets under `www/`.
+
+## Integration and access control
+
+`module_definition_with_files_provider()` registers Wiki around the same `FilesProvider` instance used by the Files module. Wiki therefore requires Files to be linked into the site binary and enabled at runtime. Wiki retains page-level authorization; access to an image is checked against the ACL of a page that references it, rather than relying on browser-side ACL state alone.
+
+The module registers separate open, authenticated, read, edit, and setup routes with their corresponding policies. Its menu and browser-page routes are in `keel.mod.yaml`; backend routes are registered in `src/api.rs` and its submodules. This is a separate Cargo package with local path dependencies on `../../core` and `../../mods/files`.
+
+## Development and tests
+
+Run from this package directory:
+
+```sh
+cargo fmt -- --check
+cargo test --offline --locked
+cargo clippy --offline --locked --all-targets -- -D warnings
+node --test tests/*.test.mjs
+```
+
+PostgreSQL-backed legacy import tests are ignored by default. They require a disposable database and the configured `TEST_DATABASE_URL`; legacy-source rehearsals may also require the documented `KEEL_TEST_ENTITY_STORAGE_*` inputs. Keep production records and credentials out of fixtures and logs.

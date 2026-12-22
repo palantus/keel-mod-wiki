@@ -17,11 +17,24 @@ pub struct LegacyWikiDocumentSnapshot {
     pub title: String,
     pub body: String,
     pub tags: Vec<String>,
+    pub linked_image_hashes: Vec<String>,
+    pub revisions: Vec<LegacyWikiRevisionSnapshot>,
     pub owner_id: String,
     pub author_id: String,
     pub read_access: String,
     pub write_access: String,
     pub created: String,
+    pub modified: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyWikiRevisionSnapshot {
+    pub title: String,
+    pub body: String,
+    pub tags: Vec<String>,
+    pub author_id: String,
+    pub read_access: String,
+    pub write_access: String,
     pub modified: String,
 }
 
@@ -133,9 +146,17 @@ pub fn extract_legacy_wiki_pages(
 ) -> Result<Vec<LegacyWikiDocumentSnapshot>, String> {
     let mut documents = Vec::new();
     let mut page_ids = BTreeSet::new();
+    let revision_ids = snapshot
+        .tags
+        .iter()
+        .filter_map(|(storage_id, tags)| {
+            (tags.contains("wiki") && tags.contains("revision")).then_some(*storage_id)
+        })
+        .collect::<BTreeSet<_>>();
+    let mut handled_revision_ids = BTreeSet::new();
 
     for (storage_id, source_tags) in &snapshot.tags {
-        if !source_tags.contains("wiki") {
+        if !source_tags.contains("wiki") || source_tags.contains("revision") {
             continue;
         }
 
@@ -176,13 +197,55 @@ pub fn extract_legacy_wiki_pages(
             }
         }
 
-        if snapshot.relations.iter().any(|relation| {
-            relation.target_id == *storage_id
-                || (relation.source_id == *storage_id
-                    && relation.relation != "owner"
-                    && relation.relation != "author")
-        }) {
+        if snapshot
+            .relations
+            .iter()
+            .any(|relation| relation.target_id == *storage_id)
+        {
             return Err(invalid(*storage_id, "relation"));
+        }
+        let mut linked_image_hashes = BTreeSet::new();
+        let mut revision_targets = Vec::new();
+        for relation in snapshot
+            .relations
+            .iter()
+            .filter(|relation| relation.source_id == *storage_id)
+        {
+            match relation.relation.as_str() {
+                "owner" | "author" => {}
+                "image" => {
+                    if relation.target_id == *storage_id
+                        || !snapshot
+                            .tags
+                            .get(&relation.target_id)
+                            .is_some_and(|tags| tags.contains("wiki-image"))
+                        || !snapshot.blobs.contains(&relation.target_id)
+                    {
+                        return Err(invalid(*storage_id, "image"));
+                    }
+                    let image_hash = snapshot
+                        .properties
+                        .get(&relation.target_id)
+                        .and_then(|properties| properties.get("hash"))
+                        .and_then(Bson::as_str)
+                        .filter(|hash| {
+                            !hash.is_empty()
+                                && hash.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                        })
+                        .ok_or_else(|| invalid(*storage_id, "image"))?;
+                    linked_image_hashes.insert(image_hash.to_owned());
+                }
+                "revision" if revision_ids.contains(&relation.target_id) => {
+                    if relation.target_id == *storage_id
+                        || !revision_targets.contains(&relation.target_id)
+                    {
+                        revision_targets.push(relation.target_id);
+                    } else {
+                        return Err(invalid(*storage_id, "revision"));
+                    }
+                }
+                _ => return Err(invalid(*storage_id, "relation")),
+            }
         }
 
         let id = string_property(snapshot, *storage_id, "id")?;
@@ -216,11 +279,34 @@ pub fn extract_legacy_wiki_pages(
             None => created.clone(),
         };
 
+        let mut revisions = Vec::with_capacity(revision_targets.len());
+        for revision_storage_id in revision_targets {
+            let (revision, revision_image_hashes) =
+                extract_legacy_wiki_revision(snapshot, *storage_id, revision_storage_id, id)?;
+            linked_image_hashes.extend(revision_image_hashes);
+            revisions.push(revision);
+            handled_revision_ids.insert(revision_storage_id);
+        }
+        revisions.sort_by(|left, right| left.modified.cmp(&right.modified));
+        let body = string_property(snapshot, *storage_id, "body")?.to_owned();
+        if legacy_image_references(&body)
+            .iter()
+            .any(|hash| !linked_image_hashes.contains(*hash))
+            || revisions.iter().any(|revision| {
+                legacy_image_references(&revision.body)
+                    .iter()
+                    .any(|hash| !linked_image_hashes.contains(*hash))
+            })
+        {
+            return Err(invalid(*storage_id, "image"));
+        }
         documents.push(LegacyWikiDocumentSnapshot {
             id: id.to_owned(),
             title: string_property(snapshot, *storage_id, "title")?.to_owned(),
-            body: string_property(snapshot, *storage_id, "body")?.to_owned(),
+            body,
             tags,
+            linked_image_hashes: linked_image_hashes.into_iter().collect(),
+            revisions,
             owner_id: related_user_id(snapshot, *storage_id, "owner")?,
             author_id: related_user_id(snapshot, *storage_id, "author")?,
             read_access: read_access.to_owned(),
@@ -230,7 +316,157 @@ pub fn extract_legacy_wiki_pages(
         });
     }
 
+    if handled_revision_ids != revision_ids {
+        let storage_id = revision_ids
+            .difference(&handled_revision_ids)
+            .next()
+            .copied()
+            .unwrap_or_default();
+        return Err(invalid(storage_id, "revision"));
+    }
+
     Ok(documents)
+}
+
+fn extract_legacy_wiki_revision(
+    snapshot: &LegacyEntityStorageSnapshot,
+    page_storage_id: u64,
+    revision_storage_id: u64,
+    page_id: &str,
+) -> Result<(LegacyWikiRevisionSnapshot, BTreeSet<String>), String> {
+    if snapshot
+        .history
+        .get(&revision_storage_id)
+        .is_some_and(|entries| !entries.is_empty())
+    {
+        return Err(invalid(revision_storage_id, "history"));
+    }
+    let properties = snapshot
+        .properties
+        .get(&revision_storage_id)
+        .ok_or_else(|| invalid(revision_storage_id, "properties"))?;
+    if let Some(property) = properties
+        .keys()
+        .find(|property| !ALLOWED_PROPERTIES.contains(&property.as_str()))
+    {
+        return Err(invalid(revision_storage_id, property));
+    }
+    if properties
+        .get("html")
+        .is_some_and(|value| !matches!(value, Bson::String(_)))
+    {
+        return Err(invalid(revision_storage_id, "html"));
+    }
+    let tags = snapshot
+        .tags
+        .get(&revision_storage_id)
+        .ok_or_else(|| invalid(revision_storage_id, "tag"))?;
+    if !tags.contains("wiki") || !tags.contains("revision") {
+        return Err(invalid(revision_storage_id, "tag"));
+    }
+    let mut user_tags = Vec::new();
+    for tag in tags {
+        if tag == "wiki" || tag == "revision" {
+            continue;
+        }
+        let Some(tag) = tag.strip_prefix("user-") else {
+            return Err(invalid(revision_storage_id, "tag"));
+        };
+        if tag.is_empty() {
+            return Err(invalid(revision_storage_id, "tag"));
+        }
+        user_tags.push(tag.to_owned());
+    }
+
+    let incoming = snapshot
+        .relations
+        .iter()
+        .filter(|relation| relation.target_id == revision_storage_id)
+        .collect::<Vec<_>>();
+    if incoming.len() != 1
+        || incoming[0].source_id != page_storage_id
+        || incoming[0].relation != "revision"
+    {
+        return Err(invalid(revision_storage_id, "relation"));
+    }
+    let mut image_hashes = BTreeSet::new();
+    for relation in snapshot
+        .relations
+        .iter()
+        .filter(|relation| relation.source_id == revision_storage_id)
+    {
+        match relation.relation.as_str() {
+            "owner" | "author" => {}
+            "image" => {
+                if relation.target_id == revision_storage_id
+                    || !snapshot
+                        .tags
+                        .get(&relation.target_id)
+                        .is_some_and(|tags| tags.contains("wiki-image"))
+                    || !snapshot.blobs.contains(&relation.target_id)
+                {
+                    return Err(invalid(revision_storage_id, "image"));
+                }
+                let hash = snapshot
+                    .properties
+                    .get(&relation.target_id)
+                    .and_then(|properties| properties.get("hash"))
+                    .and_then(Bson::as_str)
+                    .filter(|hash| {
+                        !hash.is_empty() && hash.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                    })
+                    .ok_or_else(|| invalid(revision_storage_id, "image"))?;
+                image_hashes.insert(hash.to_owned());
+            }
+            _ => return Err(invalid(revision_storage_id, "relation")),
+        }
+    }
+    if string_property(snapshot, revision_storage_id, "id")? != page_id {
+        return Err(invalid(revision_storage_id, "id"));
+    }
+    let (read_access, write_access) = match string_property(snapshot, revision_storage_id, "acl")? {
+        "r:private;w:private" => ("private", "private"),
+        "r:shared;w:shared" => ("shared", "shared"),
+        _ => return Err(invalid(revision_storage_id, "acl")),
+    };
+    let created = string_property(snapshot, revision_storage_id, "created")?.to_owned();
+    let modified = match properties.get("modified") {
+        Some(Bson::String(value)) => value.clone(),
+        Some(_) => return Err(invalid(revision_storage_id, "modified")),
+        None => created,
+    };
+    let _ = related_user_id(snapshot, revision_storage_id, "owner")?;
+    let author_id = related_user_id(snapshot, revision_storage_id, "author")?;
+    user_tags.sort();
+    Ok((
+        LegacyWikiRevisionSnapshot {
+            title: string_property(snapshot, revision_storage_id, "title")?.to_owned(),
+            body: string_property(snapshot, revision_storage_id, "body")?.to_owned(),
+            tags: user_tags,
+            author_id,
+            read_access: read_access.to_owned(),
+            write_access: write_access.to_owned(),
+            modified,
+        },
+        image_hashes,
+    ))
+}
+
+fn legacy_image_references(body: &str) -> BTreeSet<&str> {
+    let mut references = BTreeSet::new();
+    let mut remaining = body;
+    while let Some(position) = remaining.find("/img/") {
+        remaining = &remaining[position + "/img/".len()..];
+        let length = remaining
+            .bytes()
+            .take_while(u8::is_ascii_alphanumeric)
+            .count();
+        if length > 0 {
+            references.insert(&remaining[..length]);
+            remaining = &remaining[length..];
+        }
+    }
+    references
 }
 
 fn related_user_id(

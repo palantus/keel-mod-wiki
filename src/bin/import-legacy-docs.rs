@@ -51,18 +51,20 @@ async fn import_source(source: &str) -> Result<(), Box<dyn Error>> {
         .max_connections(2)
         .connect(&database_url)
         .await?;
-    let modules = [module_definition()];
-    run_migrations_with_modules(&pool, &modules, &["wiki".to_owned()]).await?;
+    let modules = [keel_mod_files::module_definition(), module_definition()];
+    run_migrations_with_modules(&pool, &modules, &["files".to_owned(), "wiki".to_owned()]).await?;
     let report = import_legacy_wiki_pages(&pool, &documents).await?;
 
     for file in &source_report.files {
         println!("source_file={} records={}", file.file_name, file.records);
     }
     println!(
-        "legacy Wiki import: candidates={} imported={} unchanged={} empty_wikisetup_noop={} empty_mywikisetup_noop={}",
+        "legacy Wiki import: candidates={} imported={} unchanged={} revisions_imported={} revisions_unchanged={} empty_wikisetup_noop={} empty_mywikisetup_noop={}",
         candidate_records,
         report.inserted,
         report.unchanged,
+        report.revisions_inserted,
+        report.revisions_unchanged,
         setup_noops.global_setup_records,
         setup_noops.user_setup_records
     );

@@ -6,13 +6,57 @@ use axum::{
     routing::{delete, patch, post},
 };
 use keel_core::{AppState, AuthenticatedUser};
+use keel_mod_files::{FileRef, FilesProvider};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::Row;
 
 use super::{api_error, can_write, id_to_title, normalize_page_id, render_body, unavailable};
 
+#[cfg(test)]
+mod image_reference_tests {
+    use super::image_file_refs;
+    use keel_mod_files::FileRef;
+
+    #[test]
+    fn extracts_unique_opaque_refs_from_image_urls_only() {
+        let body = concat!(
+            "![one](/wiki/image/0123456789abcdef0123456789abcdef?shareKey=old), ",
+            "![duplicate](/wiki/image/0123456789abcdef0123456789abcdef), ",
+            "![two](/wiki/image/ABCDEF0123456789ABCDEF0123456789), ",
+            "![bad suffix](/wiki/image/1123456789abcdef0123456789abcdef.png), ",
+            "![bad id](/wiki/image/2123456789abcdef0123456789abcdefx), ",
+            "[not-an-image](/wiki/page/3123456789abcdef0123456789abcdef)"
+        );
+
+        let refs = image_file_refs(body).expect("valid references");
+
+        assert_eq!(
+            refs,
+            vec![
+                FileRef::parse("0123456789abcdef0123456789abcdef").unwrap(),
+                FileRef::parse("abcdef0123456789abcdef0123456789").unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_more_than_one_hundred_unique_image_refs() {
+        let body = (0..=100)
+            .map(|index| format!("![image](/wiki/image/{index:032x})"))
+            .collect::<String>();
+
+        assert!(image_file_refs(&body).is_err());
+    }
+}
+
 const MAX_PAGE_BODY_BYTES: usize = 1_000_000;
+const MAX_PAGE_IMAGES: usize = 100;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImageReferenceError {
+    TooMany,
+}
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
@@ -37,6 +81,7 @@ struct WritePageRequest {
 async fn save_page(
     State(state): State<AppState>,
     Extension(user): Extension<AuthenticatedUser>,
+    Extension(files): Extension<FilesProvider>,
     Path(path_id): Path<String>,
     Json(request): Json<WritePageRequest>,
 ) -> Result<Json<Value>, Response> {
@@ -171,6 +216,16 @@ async fn save_page(
     };
 
     let (owner_id, author_id) = owner_data;
+    let image_refs = image_file_refs(&body)
+        .map_err(|_| api_error(StatusCode::BAD_REQUEST, "Too many Wiki image references"))?;
+    let mut active_image_refs = Vec::with_capacity(image_refs.len());
+    for file_ref in image_refs {
+        match files.get_file_metadata(&file_ref).await {
+            Ok(Some(_)) => active_image_refs.push(file_ref),
+            Ok(None) => {}
+            Err(_) => return Err(unavailable()),
+        }
+    }
     let result = sqlx::query(
         "INSERT INTO wiki_pages \
          (id, title, body, tags, owner_id, author_id, read_access, write_access, updated_at) \
@@ -194,6 +249,22 @@ async fn save_page(
     if result.rows_affected() == 0 {
         return Err(api_error(StatusCode::CONFLICT, "Wiki page already exists"));
     }
+    sqlx::query("DELETE FROM wiki_page_files WHERE page_id = $1")
+        .bind(&id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|_| unavailable())?;
+    for file_ref in active_image_refs {
+        sqlx::query(
+            "INSERT INTO wiki_page_files (page_id, file_ref) VALUES ($1, $2) \
+             ON CONFLICT (page_id, file_ref) DO NOTHING",
+        )
+        .bind(&id)
+        .bind(file_ref.as_str())
+        .execute(&mut *transaction)
+        .await
+        .map_err(|_| unavailable())?;
+    }
     transaction.commit().await.map_err(|_| unavailable())?;
 
     let title = if title.is_empty() {
@@ -207,6 +278,45 @@ async fn save_page(
         "body": body,
         "html": render_body(&body)
     })))
+}
+
+fn image_file_refs(body: &str) -> Result<Vec<FileRef>, ImageReferenceError> {
+    const IMAGE_PATH_PREFIX: &str = "/wiki/image/";
+    let mut refs = Vec::new();
+    let mut search_from = 0;
+    while let Some(found) = body[search_from..].find(IMAGE_PATH_PREFIX) {
+        let start = search_from + found + IMAGE_PATH_PREFIX.len();
+        let Some(candidate) = body.get(start..start.saturating_add(32)) else {
+            break;
+        };
+        let bytes = body.as_bytes();
+        if bytes.get(start + 32).is_none_or(|next| {
+            matches!(
+                *next,
+                b'?' | b'#'
+                    | b')'
+                    | b']'
+                    | b'>'
+                    | b' '
+                    | b'\t'
+                    | b'\n'
+                    | b'\r'
+                    | b'"'
+                    | b'\''
+                    | b','
+                    | b';'
+            )
+        }) && let Ok(file_ref) = FileRef::parse(candidate)
+            && !refs.contains(&file_ref)
+        {
+            refs.push(file_ref);
+            if refs.len() > MAX_PAGE_IMAGES {
+                return Err(ImageReferenceError::TooMany);
+            }
+        }
+        search_from = start + 32;
+    }
+    Ok(refs)
 }
 
 fn parse_tags(value: Option<&Value>) -> Result<Option<Vec<String>>, Response> {

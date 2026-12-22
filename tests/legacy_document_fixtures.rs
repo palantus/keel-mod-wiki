@@ -1,8 +1,10 @@
 use std::{
+    collections::BTreeSet,
     env,
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use bson::Bson;
 use keel_core::{
     extract_legacy_core_snapshots_with_remotes_for_import,
     import_legacy_core_snapshots_with_remotes, read_legacy_entity_storage_directory,
@@ -64,10 +66,10 @@ async fn remove_schema(pool: PgPool, admin: PgPool, schema: &str) {
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL and KEEL_TEST_ENTITY_STORAGE_S1/S2"]
 async fn imports_simple_wiki_pages_from_both_supplied_entity_storage_copies() {
-    let modules = [module_definition()];
-    for (name, variable, expected_documents) in [
-        ("s1", "KEEL_TEST_ENTITY_STORAGE_S1", 4_usize),
-        ("s2", "KEEL_TEST_ENTITY_STORAGE_S2", 4_usize),
+    let modules = [keel_mod_files::module_definition(), module_definition()];
+    for (name, variable, expected_documents, expected_revisions) in [
+        ("s1", "KEEL_TEST_ENTITY_STORAGE_S1", 5_usize, 1_usize),
+        ("s2", "KEEL_TEST_ENTITY_STORAGE_S2", 4_usize, 0_usize),
     ] {
         let source = env::var(variable).unwrap_or_else(|_| panic!("{variable} must be set"));
         let (storage, source_report) =
@@ -95,7 +97,7 @@ async fn imports_simple_wiki_pages_from_both_supplied_entity_storage_copies() {
         drop(storage);
 
         let (pool, admin, schema) = isolated_pool().await;
-        run_migrations_with_modules(&pool, &modules, &["wiki".to_owned()])
+        run_migrations_with_modules(&pool, &modules, &["files".to_owned(), "wiki".to_owned()])
             .await
             .unwrap_or_else(|error| panic!("{name} migrations failed: {error}"));
         import_legacy_core_snapshots_with_remotes(&pool, &core, &api_keys, &remotes, IMPORT_SECRET)
@@ -107,11 +109,24 @@ async fn imports_simple_wiki_pages_from_both_supplied_entity_storage_copies() {
             .unwrap_or_else(|error| panic!("{name} Wiki import failed: {error}"));
         assert_eq!(first.inserted, expected_documents, "{name} inserted count");
         assert_eq!(first.unchanged, 0, "{name} unchanged count");
+        assert_eq!(
+            first.revisions_inserted, expected_revisions,
+            "{name} inserted revision count"
+        );
+        assert_eq!(first.revisions_unchanged, 0, "{name} unchanged revisions");
         let second = import_legacy_wiki_pages(&pool, &documents)
             .await
             .unwrap_or_else(|error| panic!("{name} Wiki rerun failed: {error}"));
         assert_eq!(second.inserted, 0, "{name} rerun inserted count");
         assert_eq!(second.unchanged, expected_documents, "{name} rerun count");
+        assert_eq!(
+            second.revisions_inserted, 0,
+            "{name} rerun inserted revisions"
+        );
+        assert_eq!(
+            second.revisions_unchanged, expected_revisions,
+            "{name} rerun unchanged revisions"
+        );
 
         let page_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wiki_pages")
             .fetch_one(&pool)
@@ -134,7 +149,182 @@ async fn imports_simple_wiki_pages_from_both_supplied_entity_storage_copies() {
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!(private_pages, 3, "{name} private page access preservation");
+        assert_eq!(
+            private_pages,
+            expected_documents as i64 - 1,
+            "{name} private page access preservation"
+        );
         remove_schema(pool, admin, &schema).await;
+    }
+}
+
+#[test]
+#[ignore = "reads approved EntityStorage metadata only; does not print page content"]
+fn reports_value_free_legacy_wiki_image_reference_inventory() {
+    for (name, variable) in [
+        ("s1", "KEEL_TEST_ENTITY_STORAGE_S1"),
+        ("s2", "KEEL_TEST_ENTITY_STORAGE_S2"),
+    ] {
+        let source = env::var(variable).unwrap_or_else(|_| panic!("{variable} must be set"));
+        let (snapshot, _) = read_legacy_entity_storage_directory(&source, MAX_RECORD_LENGTH)
+            .unwrap_or_else(|_| panic!("{name} metadata snapshot could not be read"));
+        let (_pages, extraction_status) = match extract_legacy_wiki_pages(&snapshot) {
+            Ok(pages) => (pages, "ok"),
+            Err(error) => {
+                let field = error
+                    .split_once(" invalid ")
+                    .map(|(_, field)| field)
+                    .unwrap_or_default();
+                let safe_field = match field {
+                    "history" => "history",
+                    "properties" => "properties",
+                    "tag" => "tag",
+                    "relation" => "relation",
+                    "id" => "id",
+                    "acl" => "acl",
+                    "modified" => "modified",
+                    "created" => "created",
+                    "title" => "title",
+                    "body" => "body",
+                    "owner" => "owner",
+                    "author" => "author",
+                    _ => "other",
+                };
+                (Vec::new(), safe_field)
+            }
+        };
+        let wiki_ids = snapshot
+            .tags
+            .iter()
+            .filter_map(|(id, tags)| tags.contains("wiki").then_some(*id))
+            .collect::<BTreeSet<_>>();
+        let revision_ids = snapshot
+            .tags
+            .iter()
+            .filter_map(|(id, tags)| {
+                (tags.contains("wiki") && tags.contains("revision")).then_some(*id)
+            })
+            .collect::<BTreeSet<_>>();
+        let file_ids = snapshot
+            .tags
+            .iter()
+            .filter_map(|(id, tags)| tags.contains("file").then_some(*id))
+            .collect::<BTreeSet<_>>();
+        let wiki_image_ids = snapshot
+            .tags
+            .iter()
+            .filter_map(|(id, tags)| tags.contains("wiki-image").then_some(*id))
+            .collect::<BTreeSet<_>>();
+        let mut wiki_file_relations = 0_usize;
+        let mut page_image_relations = 0_usize;
+        let mut wiki_relation_kinds = std::collections::BTreeMap::new();
+        for relation in &snapshot.relations {
+            let touches_wiki =
+                wiki_ids.contains(&relation.source_id) || wiki_ids.contains(&relation.target_id);
+            if !touches_wiki {
+                continue;
+            }
+            if (wiki_ids.contains(&relation.source_id) && file_ids.contains(&relation.target_id))
+                || (file_ids.contains(&relation.source_id)
+                    && wiki_ids.contains(&relation.target_id))
+            {
+                wiki_file_relations += 1;
+            }
+            if relation.relation == "image"
+                && wiki_ids.contains(&relation.source_id)
+                && wiki_image_ids.contains(&relation.target_id)
+            {
+                page_image_relations += 1;
+            }
+            let kind = match relation.relation.as_str() {
+                "owner" | "author" | "file" | "image" | "attachment" | "revision" => {
+                    relation.relation.as_str()
+                }
+                _ => "other",
+            };
+            *wiki_relation_kinds.entry(kind).or_insert(0_usize) += 1;
+        }
+        let mut references = 0_usize;
+        let mut numeric_blob_matches = 0_usize;
+        let mut numeric_file_matches = 0_usize;
+        let mut opaque_reference_shapes = 0_usize;
+        let mut legacy_image_references = 0_usize;
+        let mut legacy_references_matching_images = 0_usize;
+        let image_hashes = wiki_image_ids
+            .iter()
+            .filter_map(|id| {
+                snapshot
+                    .properties
+                    .get(id)
+                    .and_then(|properties| properties.get("hash"))
+                    .and_then(Bson::as_str)
+            })
+            .collect::<BTreeSet<_>>();
+        let image_share_keys_present = wiki_image_ids
+            .iter()
+            .filter(|id| {
+                snapshot
+                    .properties
+                    .get(id)
+                    .is_some_and(|properties| properties.contains_key("shareKey"))
+            })
+            .count();
+        for body in snapshot.tags.iter().filter_map(|(id, tags)| {
+            tags.contains("wiki")
+                .then(|| snapshot.properties.get(id))
+                .flatten()
+                .and_then(|properties| properties.get("body"))
+                .and_then(Bson::as_str)
+        }) {
+            for suffix in body.split("/img/").skip(1) {
+                let token = suffix
+                    .chars()
+                    .take_while(|character| character.is_ascii_alphanumeric())
+                    .collect::<String>();
+                if token.is_empty() {
+                    continue;
+                }
+                legacy_image_references += 1;
+                legacy_references_matching_images +=
+                    usize::from(image_hashes.contains(token.as_str()));
+            }
+            for suffix in body.split("/wiki/image/").skip(1) {
+                let token = suffix
+                    .split(|character: char| !character.is_ascii_alphanumeric())
+                    .next()
+                    .unwrap_or_default();
+                if token.is_empty() {
+                    continue;
+                }
+                references += 1;
+                if token.len() == 32 && token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    opaque_reference_shapes += 1;
+                }
+                if let Ok(storage_id) = token.parse::<u64>() {
+                    numeric_blob_matches += usize::from(snapshot.blobs.contains(&storage_id));
+                    numeric_file_matches += usize::from(file_ids.contains(&storage_id));
+                }
+            }
+        }
+        println!(
+            "source={name} page_extraction={extraction_status} wiki_records={} revision_records={} current_page_records={} legacy_image_references={} legacy_refs_matching_wiki_images={} wiki_image_entities={} wiki_image_payloads={} image_share_keys_present={} page_image_relations={} image_references={} numeric_refs_matching_blob_index={} numeric_refs_matching_file_entities={} opaque_reference_shapes={} wiki_file_relations={} wiki_relation_kinds={wiki_relation_kinds:?}",
+            wiki_ids.len(),
+            revision_ids.len(),
+            wiki_ids.len() - revision_ids.len(),
+            legacy_image_references,
+            legacy_references_matching_images,
+            wiki_image_ids.len(),
+            wiki_image_ids
+                .iter()
+                .filter(|id| snapshot.blobs.contains(id))
+                .count(),
+            image_share_keys_present,
+            page_image_relations,
+            references,
+            numeric_blob_matches,
+            numeric_file_matches,
+            opaque_reference_shapes,
+            wiki_file_relations,
+        );
     }
 }

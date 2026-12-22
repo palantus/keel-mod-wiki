@@ -3,11 +3,18 @@ use std::collections::HashSet;
 use axum::{
     Extension, Json, Router,
     extract::{DefaultBodyLimit, Path, Query, State},
-    http::{HeaderValue, StatusCode, header::CACHE_CONTROL},
+    http::{
+        HeaderValue, StatusCode,
+        header::{
+            CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE,
+            X_CONTENT_TYPE_OPTIONS,
+        },
+    },
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use keel_core::{AppState, AuthenticatedUser};
+use keel_mod_files::{FileRef, FilesProvider};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -26,8 +33,19 @@ pub(crate) fn open_routes() -> Router<AppState> {
         .layer(DefaultBodyLimit::max(16 * 1024))
 }
 
-pub(crate) fn write_routes() -> Router<AppState> {
-    write::routes().merge(setup::my_routes())
+/// Routes that need an authenticated profile for domain ACL checks, but are
+/// intentionally not gated by the global `wiki.read` permission.
+pub(crate) fn authenticated_routes(files: FilesProvider) -> Router<AppState> {
+    Router::new()
+        .route("/wiki/image/{id}", get(get_image))
+        .route("/wiki/image/{id}/", get(get_image))
+        .layer(Extension(files))
+}
+
+pub(crate) fn write_routes(files: FilesProvider) -> Router<AppState> {
+    write::routes()
+        .merge(setup::my_routes())
+        .layer(Extension(files))
 }
 
 pub(crate) fn setup_routes() -> Router<AppState> {
@@ -46,6 +64,79 @@ pub(crate) fn read_routes() -> Router<AppState> {
         .route("/wiki/search/", get(search_pages))
         .route("/wiki/{id}", get(get_page))
         .route("/wiki/{id}/", get(get_page))
+}
+
+async fn get_image(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Extension(files): Extension<FilesProvider>,
+    Path(path_id): Path<String>,
+) -> Result<Response, Response> {
+    let file_ref = FileRef::parse(&path_id).map_err(|_| StatusCode::NOT_FOUND.into_response())?;
+    let metadata = files
+        .get_file_metadata(&file_ref)
+        .await
+        .map_err(|_| unavailable())?
+        .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
+    if !metadata
+        .mime_type
+        .to_ascii_lowercase()
+        .starts_with("image/")
+    {
+        return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response());
+    }
+    let content_type = HeaderValue::from_str(&metadata.mime_type)
+        .map_err(|_| StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response())?;
+
+    let page_rows = sqlx::query(
+        "SELECT page.owner_id, page.read_access \
+         FROM wiki_page_files AS image \
+         JOIN wiki_pages AS page ON page.id = image.page_id \
+         WHERE image.file_ref = $1",
+    )
+    .bind(file_ref.as_str())
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|_| unavailable())?;
+    if page_rows.is_empty() {
+        return Err(StatusCode::NOT_FOUND.into_response());
+    }
+    let mut has_accessible_page = false;
+    for row in page_rows {
+        let owner_id: Option<String> = row.try_get("owner_id").map_err(|_| unavailable())?;
+        let read_access: String = row.try_get("read_access").map_err(|_| unavailable())?;
+        if can_read(&user, owner_id.as_deref(), &read_access) {
+            has_accessible_page = true;
+            break;
+        }
+    }
+    if !has_accessible_page {
+        return Err(api_error(StatusCode::FORBIDDEN, "Wiki image access denied"));
+    }
+
+    let body = files
+        .open_content(&file_ref)
+        .await
+        .map_err(|error| match error {
+            keel_mod_files::FileContentError::FileNotFound => StatusCode::NOT_FOUND.into_response(),
+            _ => unavailable(),
+        })?;
+    let mut response = body.into_response();
+    response.headers_mut().insert(CONTENT_TYPE, content_type);
+    response
+        .headers_mut()
+        .insert(CONTENT_DISPOSITION, HeaderValue::from_static("inline"));
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    response
+        .headers_mut()
+        .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    response.headers_mut().insert(
+        CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("sandbox; default-src 'none'; script-src 'none'"),
+    );
+    Ok(response)
 }
 
 #[derive(Deserialize)]

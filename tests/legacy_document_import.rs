@@ -77,6 +77,42 @@ fn synthetic_snapshot(
     snapshot
 }
 
+fn add_revision(snapshot: &mut LegacyEntityStorageSnapshot, page_id: &str) {
+    snapshot.tags.insert(
+        12,
+        BTreeSet::from(["wiki".to_owned(), "revision".to_owned()]),
+    );
+    snapshot.properties.insert(
+        12,
+        BTreeMap::from([
+            (
+                "acl".to_owned(),
+                Bson::String("r:private;w:private".to_owned()),
+            ),
+            ("body".to_owned(), Bson::String("Earlier body".to_owned())),
+            (
+                "created".to_owned(),
+                Bson::String("2024-01-01T00:00:00.000".to_owned()),
+            ),
+            ("id".to_owned(), Bson::String(page_id.to_owned())),
+            (
+                "modified".to_owned(),
+                Bson::String("2024-01-02T00:00:00.000".to_owned()),
+            ),
+            ("title".to_owned(), Bson::String("Earlier title".to_owned())),
+        ]),
+    );
+    for (source_id, target_id, relation) in
+        [(1, 12, "revision"), (12, 10, "owner"), (12, 11, "author")]
+    {
+        snapshot.relations.insert(LegacyEntityStorageRelation {
+            source_id,
+            target_id,
+            relation: relation.to_owned(),
+        });
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; set TEST_DATABASE_URL and run with --ignored"]
 async fn imports_private_user_documents_idempotently_and_preserves_page_state() {
@@ -86,8 +122,8 @@ async fn imports_private_user_documents_idempotently_and_preserves_page_state() 
         .connect(&database_url)
         .await
         .expect("test database must be available");
-    let modules = [module_definition()];
-    run_migrations_with_modules(&pool, &modules, &["wiki".to_owned()])
+    let modules = [keel_mod_files::module_definition(), module_definition()];
+    run_migrations_with_modules(&pool, &modules, &["files".to_owned(), "wiki".to_owned()])
         .await
         .expect("Core and Wiki migrations");
 
@@ -108,12 +144,45 @@ async fn imports_private_user_documents_idempotently_and_preserves_page_state() 
     .await
     .unwrap();
 
-    let snapshot = synthetic_snapshot(&page_id, &owner_id, &author_id);
+    let mut snapshot = synthetic_snapshot(&page_id, &owner_id, &author_id);
+    add_revision(&mut snapshot, &page_id);
     let documents = extract_legacy_wiki_pages(&snapshot).unwrap();
     let first = import_legacy_wiki_pages(&pool, &documents).await.unwrap();
     assert_eq!((first.inserted, first.unchanged), (1, 0));
+    assert_eq!(
+        (first.revisions_inserted, first.revisions_unchanged),
+        (1, 0)
+    );
     let second = import_legacy_wiki_pages(&pool, &documents).await.unwrap();
     assert_eq!((second.inserted, second.unchanged), (0, 1));
+    assert_eq!(
+        (second.revisions_inserted, second.revisions_unchanged),
+        (0, 1)
+    );
+
+    let stored_revision = sqlx::query("SELECT title, body FROM wiki_revisions WHERE page_id = $1")
+        .bind(&page_id)
+        .fetch_one(&pool)
+        .await
+        .expect("legacy revision must be imported");
+    assert_eq!(
+        stored_revision.try_get::<String, _>("title").unwrap(),
+        "Earlier title"
+    );
+    assert_eq!(
+        stored_revision.try_get::<String, _>("body").unwrap(),
+        "Earlier body"
+    );
+    let stored_revision_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM wiki_revisions WHERE page_id = $1")
+            .bind(&page_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        stored_revision_count, 1,
+        "rerun must not duplicate revisions"
+    );
 
     let row = sqlx::query(
         "SELECT title, body, tags, owner_id, author_id, read_access, write_access, \
@@ -230,8 +299,8 @@ async fn missing_user_check_is_atomic_with_document_insert() {
         .connect(&database_url)
         .await
         .expect("test database must be available");
-    let modules = [module_definition()];
-    run_migrations_with_modules(&pool, &modules, &["wiki".to_owned()])
+    let modules = [keel_mod_files::module_definition(), module_definition()];
+    run_migrations_with_modules(&pool, &modules, &["files".to_owned(), "wiki".to_owned()])
         .await
         .expect("Core and Wiki migrations");
 

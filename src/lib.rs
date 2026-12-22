@@ -1,4 +1,5 @@
 use keel_core::{DataTypeDefinition, ModuleDefinition};
+use keel_mod_files::FilesProvider;
 use std::sync::LazyLock;
 
 mod api;
@@ -6,8 +7,8 @@ mod legacy_entity_storage_import;
 
 pub use legacy_entity_storage_import::{
     LegacyWikiDocumentImportError, LegacyWikiDocumentImportReport, LegacyWikiDocumentSnapshot,
-    LegacyWikiSetupNoopReport, extract_legacy_wiki_pages, import_legacy_wiki_pages,
-    inspect_legacy_wiki_setup_noops, validate_legacy_wiki_pages,
+    LegacyWikiRevisionSnapshot, LegacyWikiSetupNoopReport, extract_legacy_wiki_pages,
+    import_legacy_wiki_pages, inspect_legacy_wiki_setup_noops, validate_legacy_wiki_pages,
 };
 
 pub const MANIFEST_YAML: &str = include_str!("../keel.mod.yaml");
@@ -20,9 +21,16 @@ static MIGRATOR: LazyLock<sqlx::migrate::Migrator> = LazyLock::new(|| {
 
 /// Register Wiki routes, persistence and browser assets with a site package.
 pub fn module_definition() -> ModuleDefinition {
+    module_definition_with_files_provider(FilesProvider::new())
+}
+
+/// Register Wiki around the same Files provider supplied to the Files module.
+pub fn module_definition_with_files_provider(files: FilesProvider) -> ModuleDefinition {
     ModuleDefinition::new("wiki", MANIFEST_YAML, api::open_routes(), None)
+        .with_authenticated_routes(api::authenticated_routes(files.clone()))
+        .requires_module("files")
         .with_permission_routes("wiki.read", api::read_routes())
-        .with_permission_routes("wiki.edit", api::write_routes())
+        .with_permission_routes("wiki.edit", api::write_routes(files))
         .with_permission_routes("wiki.setup", api::setup_routes())
         .with_data_type(
             DataTypeDefinition::new("wiki", "Wiki page", "wiki", "id", "title")

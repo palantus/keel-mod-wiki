@@ -8,6 +8,8 @@ fn document() -> LegacyWikiDocumentSnapshot {
         title: "Legacy doc".to_owned(),
         body: "A **formatted** paragraph".to_owned(),
         tags: vec!["doc".to_owned()],
+        linked_image_hashes: Vec::new(),
+        revisions: Vec::new(),
         owner_id: "owner-id".to_owned(),
         author_id: "author-id".to_owned(),
         read_access: "private".to_owned(),
