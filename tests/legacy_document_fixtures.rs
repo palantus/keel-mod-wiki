@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeSet,
-    env,
+    env, fs,
+    path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -11,13 +12,40 @@ use keel_core::{
     run_migrations_with_modules,
 };
 use keel_mod_wiki::{
-    LegacyWikiSetupNoopReport, extract_legacy_wiki_pages, import_legacy_wiki_pages,
-    inspect_legacy_wiki_setup_noops, module_definition, validate_legacy_wiki_pages,
+    LegacyWikiSetupNoopReport, extract_legacy_wiki_images, extract_legacy_wiki_pages,
+    import_legacy_wiki_image_files, import_legacy_wiki_pages_with_images,
+    inspect_legacy_wiki_setup_noops, module_definition, validate_legacy_wiki_pages_with_images,
 };
 use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
 
 const IMPORT_SECRET: &str = "synthetic-test-secret-over-32-bytes";
 const MAX_RECORD_LENGTH: usize = 8 * 1024 * 1024;
+
+struct TestBlobDirectory(PathBuf);
+
+impl TestBlobDirectory {
+    fn new(name: &str) -> Self {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temporary_root = env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(env::temp_dir);
+        let directory = temporary_root.join(format!(
+            "keel-wiki-{name}-{}-{timestamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        Self(directory)
+    }
+}
+
+impl Drop for TestBlobDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 async fn isolated_pool() -> (PgPool, PgPool, String) {
     let url = env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL must be set");
@@ -67,9 +95,21 @@ async fn remove_schema(pool: PgPool, admin: PgPool, schema: &str) {
 #[ignore = "requires disposable PostgreSQL and KEEL_TEST_ENTITY_STORAGE_S1/S2"]
 async fn imports_simple_wiki_pages_from_both_supplied_entity_storage_copies() {
     let modules = [keel_mod_files::module_definition(), module_definition()];
-    for (name, variable, expected_documents, expected_revisions) in [
-        ("s1", "KEEL_TEST_ENTITY_STORAGE_S1", 5_usize, 1_usize),
-        ("s2", "KEEL_TEST_ENTITY_STORAGE_S2", 4_usize, 0_usize),
+    for (name, variable, expected_documents, expected_revisions, expected_images) in [
+        (
+            "s1",
+            "KEEL_TEST_ENTITY_STORAGE_S1",
+            5_usize,
+            1_usize,
+            1_usize,
+        ),
+        (
+            "s2",
+            "KEEL_TEST_ENTITY_STORAGE_S2",
+            4_usize,
+            0_usize,
+            0_usize,
+        ),
     ] {
         let source = env::var(variable).unwrap_or_else(|_| panic!("{variable} must be set"));
         let (storage, source_report) =
@@ -81,6 +121,8 @@ async fn imports_simple_wiki_pages_from_both_supplied_entity_storage_copies() {
                 .unwrap_or_else(|error| panic!("{name} Core extraction failed: {error}"));
         let documents = extract_legacy_wiki_pages(&storage)
             .unwrap_or_else(|error| panic!("{name} Wiki extraction failed: {error}"));
+        let images = extract_legacy_wiki_images(&storage, &documents)
+            .unwrap_or_else(|error| panic!("{name} Wiki image extraction failed: {error}"));
         let setup_noops = inspect_legacy_wiki_setup_noops(&storage)
             .unwrap_or_else(|error| panic!("{name} Wiki setup inspection failed: {error}"));
         assert_eq!(
@@ -92,8 +134,7 @@ async fn imports_simple_wiki_pages_from_both_supplied_entity_storage_copies() {
             "{name} response-equivalent setup no-ops"
         );
         assert_eq!(documents.len(), expected_documents, "{name} document count");
-        validate_legacy_wiki_pages(&documents)
-            .unwrap_or_else(|error| panic!("{name} Wiki validation failed: {error}"));
+        assert_eq!(images.len(), expected_images, "{name} image count");
         drop(storage);
 
         let (pool, admin, schema) = isolated_pool().await;
@@ -104,9 +145,37 @@ async fn imports_simple_wiki_pages_from_both_supplied_entity_storage_copies() {
             .await
             .unwrap_or_else(|error| panic!("{name} Core import failed: {error}"));
 
-        let first = import_legacy_wiki_pages(&pool, &documents)
-            .await
-            .unwrap_or_else(|error| panic!("{name} Wiki import failed: {error}"));
+        let blob_directory = TestBlobDirectory::new(name);
+        let image_import = import_legacy_wiki_image_files(
+            &pool,
+            &format!("fixture-{name}"),
+            &source,
+            &blob_directory.0,
+            &images,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{name} Wiki image file import failed: {error}"));
+        assert_eq!(image_import.files_inserted, expected_images);
+        assert_eq!(image_import.files_unchanged, 0);
+        assert_eq!(
+            image_import.payload_bytes_verified,
+            images
+                .iter()
+                .map(|image| image.size_bytes as u64)
+                .sum::<u64>(),
+            "{name} payload verification"
+        );
+        validate_legacy_wiki_pages_with_images(&documents, &image_import.file_refs)
+            .unwrap_or_else(|error| panic!("{name} Wiki validation failed: {error}"));
+
+        let expected_image_links = documents
+            .iter()
+            .map(|document| document.linked_image_hashes.len())
+            .sum::<usize>();
+        let first =
+            import_legacy_wiki_pages_with_images(&pool, &documents, &image_import.file_refs)
+                .await
+                .unwrap_or_else(|error| panic!("{name} Wiki import failed: {error}"));
         assert_eq!(first.inserted, expected_documents, "{name} inserted count");
         assert_eq!(first.unchanged, 0, "{name} unchanged count");
         assert_eq!(
@@ -114,9 +183,29 @@ async fn imports_simple_wiki_pages_from_both_supplied_entity_storage_copies() {
             "{name} inserted revision count"
         );
         assert_eq!(first.revisions_unchanged, 0, "{name} unchanged revisions");
-        let second = import_legacy_wiki_pages(&pool, &documents)
-            .await
-            .unwrap_or_else(|error| panic!("{name} Wiki rerun failed: {error}"));
+        assert_eq!(first.image_links_inserted, expected_image_links);
+        assert_eq!(first.image_links_unchanged, 0);
+        let second_image_import = import_legacy_wiki_image_files(
+            &pool,
+            &format!("fixture-{name}"),
+            &source,
+            &blob_directory.0,
+            &images,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{name} Wiki image rerun failed: {error}"));
+        assert_eq!(second_image_import.files_inserted, 0);
+        assert_eq!(second_image_import.files_unchanged, expected_images);
+        if expected_image_links > 0 {
+            sqlx::query("DELETE FROM wiki_page_files")
+                .execute(&pool)
+                .await
+                .expect("simulate missing page-image link rows");
+        }
+        let second =
+            import_legacy_wiki_pages_with_images(&pool, &documents, &second_image_import.file_refs)
+                .await
+                .unwrap_or_else(|error| panic!("{name} Wiki rerun failed: {error}"));
         assert_eq!(second.inserted, 0, "{name} rerun inserted count");
         assert_eq!(second.unchanged, expected_documents, "{name} rerun count");
         assert_eq!(
@@ -127,6 +216,14 @@ async fn imports_simple_wiki_pages_from_both_supplied_entity_storage_copies() {
             second.revisions_unchanged, expected_revisions,
             "{name} rerun unchanged revisions"
         );
+        assert_eq!(second.image_links_inserted, expected_image_links);
+        assert_eq!(second.image_links_unchanged, 0);
+        let third =
+            import_legacy_wiki_pages_with_images(&pool, &documents, &second_image_import.file_refs)
+                .await
+                .unwrap_or_else(|error| panic!("{name} reconciled Wiki rerun failed: {error}"));
+        assert_eq!(third.image_links_inserted, 0);
+        assert_eq!(third.image_links_unchanged, expected_image_links);
 
         let page_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wiki_pages")
             .fetch_one(&pool)
@@ -135,6 +232,29 @@ async fn imports_simple_wiki_pages_from_both_supplied_entity_storage_copies() {
         assert_eq!(
             page_count, expected_documents as i64,
             "{name} stored page count"
+        );
+        let image_link_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wiki_page_files")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            image_link_count, expected_image_links as i64,
+            "{name} persisted page-image links"
+        );
+        let legacy_page_image_urls: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM wiki_pages WHERE body LIKE '%/img/%'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let legacy_revision_image_urls: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM wiki_revisions WHERE body LIKE '%/img/%'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(legacy_page_image_urls, 0, "{name} page image URL rewrite");
+        assert_eq!(
+            legacy_revision_image_urls, 0,
+            "{name} revision image URL rewrite"
         );
         let shared_pages: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM wiki_pages WHERE read_access = 'shared' AND write_access = 'shared'",

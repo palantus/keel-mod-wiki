@@ -2,7 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use bson::Bson;
 use keel_core::{LegacyEntityStorageRelation, LegacyEntityStorageSnapshot};
-use keel_mod_wiki::extract_legacy_wiki_pages;
+use keel_mod_files::FileRef;
+use keel_mod_wiki::{
+    extract_legacy_wiki_images, extract_legacy_wiki_pages, rewrite_legacy_wiki_image_references,
+};
 
 fn document_snapshot() -> LegacyEntityStorageSnapshot {
     let mut snapshot = LegacyEntityStorageSnapshot::default();
@@ -160,6 +163,61 @@ fn extracts_page_image_relations_as_legacy_image_hashes() {
     let documents = extract_legacy_wiki_pages(&snapshot).unwrap();
     assert_eq!(documents.len(), 1);
     assert_eq!(documents[0].linked_image_hashes, ["legacyimagehash"]);
+    assert_eq!(documents[0].linked_image_storage_ids, [20]);
+    let images = extract_legacy_wiki_images(&snapshot, &documents).unwrap();
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].storage_id, 20);
+    assert_eq!(images[0].hash, "legacyimagehash");
+    assert_eq!(images[0].name, "image.png");
+    assert_eq!(images[0].mime_type, "image/png");
+    assert_eq!(images[0].size_bytes, 12);
+    assert_eq!(images[0].owner_id, "owner-id");
+    assert!(images[0].has_blob_payload);
+}
+
+#[test]
+fn rewrites_legacy_image_urls_without_persisting_legacy_query_secrets() {
+    let image_ref = FileRef::parse("0123456789abcdef0123456789abcdef").unwrap();
+    let mappings = BTreeMap::from([("legacyimagehash".to_owned(), image_ref)]);
+    let rewritten = rewrite_legacy_wiki_image_references(
+        "![image](/img/legacyimagehash?shareKey=synthetic-secret)",
+        &mappings,
+    )
+    .unwrap();
+
+    assert_eq!(
+        rewritten,
+        "![image](/api/wiki/image/0123456789abcdef0123456789abcdef)"
+    );
+    assert!(!rewritten.contains("synthetic-secret"));
+}
+
+#[test]
+fn rewrites_legacy_markdown_img_destinations_and_drops_complete_queries() {
+    let first = FileRef::parse("0123456789abcdef0123456789abcdef").unwrap();
+    let second = FileRef::parse("abcdef0123456789abcdef0123456789").unwrap();
+    let mappings = BTreeMap::from([
+        ("firsthash".to_owned(), first),
+        ("secondhash".to_owned(), second),
+    ]);
+    let rewritten = rewrite_legacy_wiki_image_references(
+        "Text /img/firsthash stays text; ![a](/img/firsthash?shareKey=secret&x=a%26b) and [link](/img/firsthash?linkKey=another-secret) and ![b](/img/secondhash?token=other#fragment)",
+        &mappings,
+    )
+    .unwrap();
+
+    assert_eq!(
+        rewritten,
+        "Text /img/firsthash stays text; ![a](/api/wiki/image/0123456789abcdef0123456789abcdef) and [link](/api/wiki/image/0123456789abcdef0123456789abcdef) and ![b](/api/wiki/image/abcdef0123456789abcdef0123456789)"
+    );
+    assert_eq!(
+        rewrite_legacy_wiki_image_references(
+            "![trailing](/img/firsthash?shareKey=secret&x=value#fragment",
+            &mappings,
+        )
+        .unwrap(),
+        "![trailing](/api/wiki/image/0123456789abcdef0123456789abcdef"
+    );
 }
 
 #[test]

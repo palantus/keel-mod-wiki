@@ -1,5 +1,9 @@
+use std::collections::BTreeMap;
+
+use keel_mod_files::FileRef;
 use keel_mod_wiki::{
     LegacyWikiDocumentImportError, LegacyWikiDocumentSnapshot, validate_legacy_wiki_pages,
+    validate_legacy_wiki_pages_with_images,
 };
 
 fn document() -> LegacyWikiDocumentSnapshot {
@@ -9,6 +13,7 @@ fn document() -> LegacyWikiDocumentSnapshot {
         body: "A **formatted** paragraph".to_owned(),
         tags: vec!["doc".to_owned()],
         linked_image_hashes: Vec::new(),
+        linked_image_storage_ids: Vec::new(),
         revisions: Vec::new(),
         owner_id: "owner-id".to_owned(),
         author_id: "author-id".to_owned(),
@@ -32,6 +37,24 @@ fn rejects_impossible_legacy_document_timestamp_before_database_work() {
         validate_legacy_wiki_pages(&[invalid]),
         Err(LegacyWikiDocumentImportError::InvalidSnapshot {
             field: "created",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn validates_image_links_only_when_every_legacy_hash_has_one_opaque_file_ref() {
+    let mut image_page = document();
+    image_page.body = "![image](/img/legacyimage)".to_owned();
+    image_page.linked_image_hashes = vec!["legacyimage".to_owned()];
+    let file_ref = FileRef::parse("0123456789abcdef0123456789abcdef").unwrap();
+    let image_refs = BTreeMap::from([("legacyimage".to_owned(), file_ref)]);
+
+    assert!(validate_legacy_wiki_pages_with_images(&[image_page.clone()], &image_refs).is_ok());
+    assert!(matches!(
+        validate_legacy_wiki_pages_with_images(&[image_page], &BTreeMap::new()),
+        Err(LegacyWikiDocumentImportError::InvalidSnapshot {
+            field: "image mapping",
             ..
         })
     ));

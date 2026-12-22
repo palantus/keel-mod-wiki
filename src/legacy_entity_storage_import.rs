@@ -1,12 +1,14 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bson::Bson;
 use keel_core::{LegacyEntityStorageRelation, LegacyEntityStorageSnapshot};
+use keel_mod_files::FileRef;
 
 mod db;
 pub use db::{
-    LegacyWikiDocumentImportError, LegacyWikiDocumentImportReport, import_legacy_wiki_pages,
-    validate_legacy_wiki_pages,
+    LegacyWikiDocumentImportError, LegacyWikiDocumentImportReport, LegacyWikiImageImportReport,
+    import_legacy_wiki_image_files, import_legacy_wiki_pages, import_legacy_wiki_pages_with_images,
+    validate_legacy_wiki_pages, validate_legacy_wiki_pages_with_images,
 };
 
 const ALLOWED_PROPERTIES: &[&str] = &["acl", "body", "created", "html", "id", "modified", "title"];
@@ -18,6 +20,7 @@ pub struct LegacyWikiDocumentSnapshot {
     pub body: String,
     pub tags: Vec<String>,
     pub linked_image_hashes: Vec<String>,
+    pub linked_image_storage_ids: Vec<u64>,
     pub revisions: Vec<LegacyWikiRevisionSnapshot>,
     pub owner_id: String,
     pub author_id: String,
@@ -36,6 +39,18 @@ pub struct LegacyWikiRevisionSnapshot {
     pub read_access: String,
     pub write_access: String,
     pub modified: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyWikiImageSnapshot {
+    pub storage_id: u64,
+    pub hash: String,
+    pub name: String,
+    pub mime_type: String,
+    pub size_bytes: i64,
+    pub owner_id: String,
+    pub created: String,
+    pub has_blob_payload: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -205,6 +220,7 @@ pub fn extract_legacy_wiki_pages(
             return Err(invalid(*storage_id, "relation"));
         }
         let mut linked_image_hashes = BTreeSet::new();
+        let mut linked_image_storage_ids = BTreeSet::new();
         let mut revision_targets = Vec::new();
         for relation in snapshot
             .relations
@@ -234,6 +250,7 @@ pub fn extract_legacy_wiki_pages(
                         })
                         .ok_or_else(|| invalid(*storage_id, "image"))?;
                     linked_image_hashes.insert(image_hash.to_owned());
+                    linked_image_storage_ids.insert(relation.target_id);
                 }
                 "revision" if revision_ids.contains(&relation.target_id) => {
                     if relation.target_id == *storage_id
@@ -281,9 +298,10 @@ pub fn extract_legacy_wiki_pages(
 
         let mut revisions = Vec::with_capacity(revision_targets.len());
         for revision_storage_id in revision_targets {
-            let (revision, revision_image_hashes) =
+            let (revision, revision_image_hashes, revision_image_storage_ids) =
                 extract_legacy_wiki_revision(snapshot, *storage_id, revision_storage_id, id)?;
             linked_image_hashes.extend(revision_image_hashes);
+            linked_image_storage_ids.extend(revision_image_storage_ids);
             revisions.push(revision);
             handled_revision_ids.insert(revision_storage_id);
         }
@@ -306,6 +324,7 @@ pub fn extract_legacy_wiki_pages(
             body,
             tags,
             linked_image_hashes: linked_image_hashes.into_iter().collect(),
+            linked_image_storage_ids: linked_image_storage_ids.into_iter().collect(),
             revisions,
             owner_id: related_user_id(snapshot, *storage_id, "owner")?,
             author_id: related_user_id(snapshot, *storage_id, "author")?,
@@ -328,12 +347,174 @@ pub fn extract_legacy_wiki_pages(
     Ok(documents)
 }
 
+/// Extract and validate legacy images referenced by supported pages.
+/// Legacy image entities have no owner relation, so Files ownership comes from
+/// their referencing page; cross-owner references are rejected as ambiguous.
+/// Share-key values are intentionally neither returned nor persisted.
+pub fn extract_legacy_wiki_images(
+    snapshot: &LegacyEntityStorageSnapshot,
+    documents: &[LegacyWikiDocumentSnapshot],
+) -> Result<Vec<LegacyWikiImageSnapshot>, String> {
+    const IMAGE_PROPERTIES: &[&str] = &["hash", "mime", "name", "shareKey", "size", "timestamp"];
+
+    let mut owners_by_image = BTreeMap::<u64, String>::new();
+    for document in documents {
+        for storage_id in &document.linked_image_storage_ids {
+            if owners_by_image
+                .insert(*storage_id, document.owner_id.clone())
+                .is_some_and(|owner_id| owner_id != document.owner_id)
+            {
+                return Err(invalid(*storage_id, "image owner mapping"));
+            }
+        }
+    }
+    let image_ids = snapshot
+        .tags
+        .iter()
+        .filter_map(|(storage_id, tags)| tags.contains("wiki-image").then_some(*storage_id))
+        .collect::<BTreeSet<_>>();
+    let referenced_ids = owners_by_image.keys().copied().collect::<BTreeSet<_>>();
+    if image_ids != referenced_ids {
+        let storage_id = image_ids
+            .symmetric_difference(&referenced_ids)
+            .next()
+            .copied()
+            .unwrap_or_default();
+        return Err(invalid(storage_id, "image relation"));
+    }
+
+    let mut hashes = BTreeSet::new();
+    let mut images = Vec::with_capacity(image_ids.len());
+    for storage_id in image_ids {
+        if snapshot
+            .history
+            .get(&storage_id)
+            .is_some_and(|entries| !entries.is_empty())
+            || !snapshot.blobs.contains(&storage_id)
+        {
+            return Err(invalid(storage_id, "image payload"));
+        }
+        if snapshot
+            .relations
+            .iter()
+            .any(|relation| relation.source_id == storage_id)
+            || snapshot
+                .relations
+                .iter()
+                .any(|relation| relation.target_id == storage_id && relation.relation != "image")
+        {
+            return Err(invalid(storage_id, "image relation"));
+        }
+        let properties = snapshot
+            .properties
+            .get(&storage_id)
+            .ok_or_else(|| invalid(storage_id, "image properties"))?;
+        if properties
+            .keys()
+            .any(|property| !IMAGE_PROPERTIES.contains(&property.as_str()))
+            || properties
+                .get("shareKey")
+                .is_some_and(|value| !matches!(value, Bson::String(_)))
+        {
+            return Err(invalid(storage_id, "image properties"));
+        }
+        let hash = properties
+            .get("hash")
+            .and_then(Bson::as_str)
+            .filter(|value| {
+                !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            })
+            .ok_or_else(|| invalid(storage_id, "image hash"))?
+            .to_owned();
+        if !hashes.insert(hash.clone()) {
+            return Err(invalid(storage_id, "duplicate image hash"));
+        }
+        let name = properties
+            .get("name")
+            .and_then(Bson::as_str)
+            .filter(|value| {
+                !value.trim().is_empty()
+                    && value.len() <= 9999
+                    && !value.chars().any(|character| {
+                        character.is_control() || matches!(character, '/' | '\\' | '#')
+                    })
+            })
+            .ok_or_else(|| invalid(storage_id, "image name"))?
+            .to_owned();
+        let mime_type = properties
+            .get("mime")
+            .and_then(Bson::as_str)
+            .filter(|value| {
+                value.to_ascii_lowercase().starts_with("image/")
+                    && value.len() <= 255
+                    && !value.chars().any(char::is_control)
+            })
+            .ok_or_else(|| invalid(storage_id, "image mime"))?
+            .to_owned();
+        let size_bytes = match properties.get("size") {
+            Some(Bson::Int32(value)) if *value >= 0 => i64::from(*value),
+            Some(Bson::Int64(value)) if *value >= 0 => *value,
+            Some(Bson::Double(value))
+                if value.is_finite()
+                    && *value >= 0.0
+                    && value.fract() == 0.0
+                    && *value < i64::MAX as f64 =>
+            {
+                *value as i64
+            }
+            _ => return Err(invalid(storage_id, "image size")),
+        };
+        if size_bytes > 1_073_741_824 {
+            return Err(invalid(storage_id, "image size"));
+        }
+        let created = properties
+            .get("timestamp")
+            .and_then(Bson::as_str)
+            .ok_or_else(|| invalid(storage_id, "image timestamp"))?
+            .to_owned();
+        images.push(LegacyWikiImageSnapshot {
+            storage_id,
+            hash,
+            name,
+            mime_type,
+            size_bytes,
+            owner_id: owners_by_image
+                .get(&storage_id)
+                .cloned()
+                .ok_or_else(|| invalid(storage_id, "image owner"))?,
+            created,
+            has_blob_payload: true,
+        });
+    }
+    Ok(images)
+}
+
+/// Convert supported legacy `/img/<hash>` Markdown destinations to opaque Keel image routes.
+pub fn rewrite_legacy_wiki_image_references(
+    body: &str,
+    image_refs: &BTreeMap<String, FileRef>,
+) -> Result<String, String> {
+    let mut output = String::with_capacity(body.len());
+    let mut copied_until = 0;
+    for (url_range, hash) in legacy_image_url_ranges(body) {
+        let file_ref = image_refs
+            .get(hash)
+            .ok_or_else(|| "legacy Wiki image reference has no imported file".to_owned())?;
+        output.push_str(&body[copied_until..url_range.start]);
+        output.push_str("/api/wiki/image/");
+        output.push_str(file_ref.as_str());
+        copied_until = url_range.end;
+    }
+    output.push_str(&body[copied_until..]);
+    Ok(output)
+}
+
 fn extract_legacy_wiki_revision(
     snapshot: &LegacyEntityStorageSnapshot,
     page_storage_id: u64,
     revision_storage_id: u64,
     page_id: &str,
-) -> Result<(LegacyWikiRevisionSnapshot, BTreeSet<String>), String> {
+) -> Result<(LegacyWikiRevisionSnapshot, BTreeSet<String>, BTreeSet<u64>), String> {
     if snapshot
         .history
         .get(&revision_storage_id)
@@ -390,6 +571,7 @@ fn extract_legacy_wiki_revision(
         return Err(invalid(revision_storage_id, "relation"));
     }
     let mut image_hashes = BTreeSet::new();
+    let mut image_storage_ids = BTreeSet::new();
     for relation in snapshot
         .relations
         .iter()
@@ -417,6 +599,7 @@ fn extract_legacy_wiki_revision(
                     })
                     .ok_or_else(|| invalid(revision_storage_id, "image"))?;
                 image_hashes.insert(hash.to_owned());
+                image_storage_ids.insert(relation.target_id);
             }
             _ => return Err(invalid(revision_storage_id, "relation")),
         }
@@ -449,24 +632,37 @@ fn extract_legacy_wiki_revision(
             modified,
         },
         image_hashes,
+        image_storage_ids,
     ))
 }
 
 fn legacy_image_references(body: &str) -> BTreeSet<&str> {
-    let mut references = BTreeSet::new();
-    let mut remaining = body;
-    while let Some(position) = remaining.find("/img/") {
-        remaining = &remaining[position + "/img/".len()..];
-        let length = remaining
-            .bytes()
-            .take_while(u8::is_ascii_alphanumeric)
-            .count();
-        if length > 0 {
-            references.insert(&remaining[..length]);
-            remaining = &remaining[length..];
+    legacy_image_url_ranges(body)
+        .into_iter()
+        .map(|(_, hash)| hash)
+        .collect()
+}
+
+fn legacy_image_url_ranges(body: &str) -> Vec<(std::ops::Range<usize>, &str)> {
+    let mut ranges = Vec::new();
+    let mut search_from = 0;
+    while let Some(marker) = body[search_from..].find("](") {
+        let url_start = search_from + marker + 2;
+        let url_end = body[url_start..]
+            .find([')', ' ', '\t', '\r', '\n'])
+            .map(|offset| url_start + offset)
+            .unwrap_or(body.len());
+        let url = &body[url_start..url_end];
+        if let Some(path) = url.strip_prefix("/img/") {
+            let hash_len = path.bytes().take_while(u8::is_ascii_alphanumeric).count();
+            let suffix = &path[hash_len..];
+            if hash_len > 0 && (suffix.is_empty() || suffix.starts_with(['?', '#'])) {
+                ranges.push((url_start..url_end, &path[..hash_len]));
+            }
         }
+        search_from = url_end.saturating_add(1).min(body.len());
     }
-    references
+    ranges
 }
 
 fn related_user_id(

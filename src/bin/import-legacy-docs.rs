@@ -1,9 +1,10 @@
-use std::{env, error::Error, io};
+use std::{env, error::Error, io, path::Path};
 
 use keel_core::{read_legacy_entity_storage_directory, run_migrations_with_modules};
 use keel_mod_wiki::{
-    extract_legacy_wiki_pages, import_legacy_wiki_pages, inspect_legacy_wiki_setup_noops,
-    module_definition, validate_legacy_wiki_pages,
+    extract_legacy_wiki_images, extract_legacy_wiki_pages, import_legacy_wiki_image_files,
+    import_legacy_wiki_pages_with_images, inspect_legacy_wiki_setup_noops, module_definition,
+    validate_legacy_wiki_pages, validate_legacy_wiki_pages_with_images,
 };
 use sqlx::postgres::PgPoolOptions;
 
@@ -42,8 +43,19 @@ async fn import_source(source: &str) -> Result<(), Box<dyn Error>> {
         .filter(|tags| tags.contains("wiki"))
         .count();
     let documents = extract_legacy_wiki_pages(&snapshot)?;
+    let images = extract_legacy_wiki_images(&snapshot, &documents)?;
     validate_legacy_wiki_pages(&documents)?;
     let setup_noops = inspect_legacy_wiki_setup_noops(&snapshot)?;
+    let source_key = source_key(source)?;
+    let blob_directory = if images.is_empty() {
+        None
+    } else {
+        Some(
+            env::var_os("FILES_BLOB_DIR")
+                .map(std::path::PathBuf::from)
+                .ok_or_else(|| io::Error::other("FILES_BLOB_DIR must be set for Wiki images"))?,
+        )
+    };
 
     let database_url =
         env::var("DATABASE_URL").map_err(|_| io::Error::other("DATABASE_URL must be set"))?;
@@ -53,31 +65,85 @@ async fn import_source(source: &str) -> Result<(), Box<dyn Error>> {
         .await?;
     let modules = [keel_mod_files::module_definition(), module_definition()];
     run_migrations_with_modules(&pool, &modules, &["files".to_owned(), "wiki".to_owned()]).await?;
-    let report = import_legacy_wiki_pages(&pool, &documents).await?;
+    let image_import = if let Some(blob_directory) = blob_directory {
+        import_legacy_wiki_image_files(&pool, source_key, source, blob_directory, &images).await?
+    } else {
+        keel_mod_wiki::LegacyWikiImageImportReport::default()
+    };
+    let has_images = !images.is_empty();
+    validate_legacy_wiki_pages_with_images(&documents, &image_import.file_refs).map_err(
+        |error| {
+            if has_images {
+                wiki_import_failure_after_files(error)
+            } else {
+                io::Error::other(error)
+            }
+        },
+    )?;
+    let report = import_legacy_wiki_pages_with_images(&pool, &documents, &image_import.file_refs)
+        .await
+        .map_err(|error| {
+            if has_images {
+                wiki_import_failure_after_files(error)
+            } else {
+                io::Error::other(error)
+            }
+        })?;
 
     for file in &source_report.files {
         println!("source_file={} records={}", file.file_name, file.records);
     }
     println!(
-        "legacy Wiki import: candidates={} imported={} unchanged={} revisions_imported={} revisions_unchanged={} empty_wikisetup_noop={} empty_mywikisetup_noop={}",
+        "legacy Wiki import: candidates={} imported={} unchanged={} revisions_imported={} revisions_unchanged={} images_imported={} images_unchanged={} image_payload_bytes_verified={} page_image_links_imported={} page_image_links_unchanged={} empty_wikisetup_noop={} empty_mywikisetup_noop={}",
         candidate_records,
         report.inserted,
         report.unchanged,
         report.revisions_inserted,
         report.revisions_unchanged,
+        image_import.files_inserted,
+        image_import.files_unchanged,
+        image_import.payload_bytes_verified,
+        report.image_links_inserted,
+        report.image_links_unchanged,
         setup_noops.global_setup_records,
         setup_noops.user_setup_records
     );
     println!(
-        "only simple private/private and shared/shared Wiki page ACLs were imported; empty setup records were counted as response-equivalent no-ops but their storage/relations were not copied; other source entities, relationships, histories, and blob payloads remain unmigrated"
+        "only simple private/private and shared/shared Wiki page ACLs were imported; empty setup records were counted as response-equivalent no-ops but their storage/relations were not copied; non-Wiki Files objects, shares, other source entities, relationships, and unsupported histories remain unmigrated"
     );
     pool.close().await;
     Ok(())
 }
 
+fn wiki_import_failure_after_files(error: impl std::fmt::Display) -> io::Error {
+    io::Error::other(format!(
+        "Wiki page import failed after Files rows and blobs remain committed; retry with the unchanged source snapshot after resolving any Wiki conflict, and do not manually delete files or blobs before reconciliation: {error}"
+    ))
+}
+
+fn source_key(source: &str) -> Result<&str, io::Error> {
+    let path = Path::new(source);
+    let directory_name = path.file_name().and_then(|name| name.to_str());
+    let key = if directory_name == Some("storage") {
+        path.parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+    } else {
+        directory_name
+    };
+    key.filter(|name| {
+        !name.is_empty()
+            && name.len() <= 80
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    })
+    .ok_or_else(|| io::Error::other("source directory name must be a short ASCII key"))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{USAGE, parse_arguments};
+    use super::{USAGE, parse_arguments, source_key, wiki_import_failure_after_files};
 
     #[test]
     fn legacy_document_import_requires_explicit_partial_confirmation() {
@@ -87,5 +153,26 @@ mod tests {
             parse_arguments(&[source, "--confirm-partial".to_owned()]),
             Ok("/safe/storage")
         );
+    }
+
+    #[test]
+    fn image_source_key_uses_only_a_valid_directory_basename() {
+        assert_eq!(source_key("/safe/ahkpro-s1").unwrap(), "ahkpro-s1");
+        assert_eq!(source_key("/safe/ahkpro-s1/storage").unwrap(), "ahkpro-s1");
+        assert!(source_key("/safe/name with spaces").is_err());
+        assert!(source_key("/").is_err());
+    }
+
+    #[test]
+    fn reports_files_commit_when_wiki_import_fails_after_image_import() {
+        let error = wiki_import_failure_after_files("page conflict");
+
+        assert!(
+            error
+                .to_string()
+                .contains("Files rows and blobs remain committed")
+        );
+        assert!(error.to_string().contains("unchanged source snapshot"));
+        assert!(error.to_string().contains("page conflict"));
     }
 }
