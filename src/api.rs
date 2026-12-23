@@ -25,6 +25,16 @@ mod write;
 const MAX_SEARCH_CANDIDATES: i64 = 5_000;
 const MAX_TITLE_LOOKUP_QUERY_BYTES: usize = 8_192;
 const MAX_TITLE_LOOKUPS: usize = 100;
+type PageRevisionValues = (
+    String,
+    String,
+    Vec<String>,
+    Option<String>,
+    Option<String>,
+    String,
+    Option<i64>,
+    Vec<Value>,
+);
 
 pub(crate) fn open_routes() -> Router<AppState> {
     Router::new()
@@ -451,16 +461,10 @@ async fn get_page(
         row.try_get("author_name").map_err(|_| unavailable())?;
     let active_modified: String = row.try_get("modified").map_err(|_| unavailable())?;
 
-    let (title, body, tags, author_id, author_name, modified, revision_id, revisions): (
-        String,
-        String,
-        Vec<String>,
-        Option<String>,
-        Option<String>,
-        String,
-        Option<i64>,
-        Vec<Value>,
-    ) = if let Some(revision_id) = query.revision {
+    let (title, body, tags, author_id, author_name, modified, revision_id, revisions):
+        PageRevisionValues =
+        if let Some(revision_id) = query.revision
+    {
         let revision = sqlx::query(
             "SELECT revision.title, revision.body, revision.tags, revision.author_id, \
                         revision.created_at::text AS modified, author.name AS author_name \
@@ -598,12 +602,7 @@ pub(crate) fn normalize_page_id(value: &str) -> String {
     let mut result = String::new();
     let mut dash = false;
     for character in filtered.chars() {
-        if character.is_whitespace() {
-            if !dash {
-                result.push('-');
-                dash = true;
-            }
-        } else if character == '-' {
+        if character.is_whitespace() || character == '-' {
             if !dash {
                 result.push('-');
                 dash = true;
