@@ -4,11 +4,12 @@ use std::{
     fmt,
 };
 
-use keel_core::legacy_wall_clock_timestamp_as_utc;
+use keel_core::{AccessMode, ObjectAclRule, legacy_wall_clock_timestamp_as_utc};
 use sqlx::{PgPool, Row};
 
 use super::{
-    LegacyWikiDocumentSnapshot, LegacyWikiRevisionSnapshot, rewrite_legacy_wiki_image_references,
+    LegacyWikiDocumentSnapshot, LegacyWikiRevisionSnapshot, access_for_right, access_mode_name,
+    rewrite_legacy_wiki_image_references,
 };
 use keel_mod_files::{FileRef, LegacyFileSnapshot, LegacyFilesImportSnapshot, import_legacy_files};
 
@@ -22,7 +23,7 @@ pub struct LegacyWikiDocumentImportReport {
     pub image_links_unchanged: usize,
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Default, Clone, PartialEq, Eq)]
 pub struct LegacyWikiImageImportReport {
     pub file_refs: BTreeMap<String, FileRef>,
     pub files_inserted: usize,
@@ -30,12 +31,31 @@ pub struct LegacyWikiImageImportReport {
     pub payload_bytes_verified: u64,
 }
 
-#[derive(Debug)]
+impl fmt::Debug for LegacyWikiImageImportReport {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LegacyWikiImageImportReport")
+            .field("file_ref_count", &self.file_refs.len())
+            .field("files_inserted", &self.files_inserted)
+            .field("files_unchanged", &self.files_unchanged)
+            .field("payload_bytes_verified", &self.payload_bytes_verified)
+            .finish()
+    }
+}
+
 pub enum LegacyWikiDocumentImportError {
     InvalidSnapshot { index: usize, field: &'static str },
     MissingUsers { count: usize },
+    MissingRoles { count: usize },
+    MissingPermissions { count: usize },
     Conflict { index: usize },
     Database(sqlx::Error),
+}
+
+impl fmt::Debug for LegacyWikiDocumentImportError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, formatter)
+    }
 }
 
 impl fmt::Display for LegacyWikiDocumentImportError {
@@ -49,7 +69,15 @@ impl fmt::Display for LegacyWikiDocumentImportError {
             }
             Self::MissingUsers { count } => write!(
                 formatter,
-                "legacy Wiki document import has {count} owner/author references missing from the target"
+                "legacy Wiki document import has {count} user references missing from the target"
+            ),
+            Self::MissingRoles { count } => write!(
+                formatter,
+                "legacy Wiki document import has {count} role references missing from the target"
+            ),
+            Self::MissingPermissions { count } => write!(
+                formatter,
+                "legacy Wiki document import has {count} permission references missing from the target"
             ),
             Self::Conflict { index } => write!(
                 formatter,
@@ -224,6 +252,20 @@ pub async fn import_legacy_wiki_pages_with_images(
                     .iter()
                     .map(|revision| revision.revision.author_id.clone()),
             );
+            users.extend(
+                prepared
+                    .document
+                    .acl_rules
+                    .iter()
+                    .flat_map(|rule| rule.user_ids.iter().cloned()),
+            );
+            users.extend(prepared.revisions.iter().flat_map(|revision| {
+                revision
+                    .revision
+                    .acl_rules
+                    .iter()
+                    .flat_map(|rule| rule.user_ids.iter().cloned())
+            }));
             users
         })
         .collect::<BTreeSet<_>>()
@@ -261,6 +303,65 @@ pub async fn import_legacy_wiki_pages_with_images(
             count: required_users.len() - found_users.len(),
         });
     }
+    let required_roles = prepared
+        .iter()
+        .flat_map(|prepared| {
+            prepared
+                .document
+                .acl_rules
+                .iter()
+                .chain(
+                    prepared
+                        .revisions
+                        .iter()
+                        .flat_map(|revision| revision.revision.acl_rules.iter()),
+                )
+                .filter_map(|rule| rule.role_id.clone())
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let found_roles =
+        sqlx::query_scalar::<_, String>("SELECT id FROM roles WHERE id = ANY($1) FOR KEY SHARE")
+            .bind(&required_roles)
+            .fetch_all(&mut *transaction)
+            .await?;
+    if found_roles.len() != required_roles.len() {
+        transaction.rollback().await?;
+        return Err(LegacyWikiDocumentImportError::MissingRoles {
+            count: required_roles.len() - found_roles.len(),
+        });
+    }
+    let required_permissions = prepared
+        .iter()
+        .flat_map(|prepared| {
+            prepared
+                .document
+                .acl_rules
+                .iter()
+                .chain(
+                    prepared
+                        .revisions
+                        .iter()
+                        .flat_map(|revision| revision.revision.acl_rules.iter()),
+                )
+                .filter_map(|rule| rule.permission_id.clone())
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let found_permissions = sqlx::query_scalar::<_, String>(
+        "SELECT id FROM permissions WHERE id = ANY($1) FOR KEY SHARE",
+    )
+    .bind(&required_permissions)
+    .fetch_all(&mut *transaction)
+    .await?;
+    if found_permissions.len() != required_permissions.len() {
+        transaction.rollback().await?;
+        return Err(LegacyWikiDocumentImportError::MissingPermissions {
+            count: required_permissions.len() - found_permissions.len(),
+        });
+    }
 
     let mut report = LegacyWikiDocumentImportReport::default();
     for (index, prepared) in prepared.iter().enumerate() {
@@ -287,6 +388,9 @@ pub async fn import_legacy_wiki_pages_with_images(
             == 1;
         if inserted {
             report.inserted += 1;
+            for rule in &document.acl_rules {
+                insert_page_acl_rule(&mut transaction, &document.id, rule).await?;
+            }
             for hash in &document.linked_image_hashes {
                 let file_ref = image_refs
                     .get(hash)
@@ -299,10 +403,10 @@ pub async fn import_legacy_wiki_pages_with_images(
                 report.image_links_inserted += 1;
             }
             for revision in &prepared.revisions {
-                sqlx::query(
+                let revision_id: i64 = sqlx::query_scalar(
                     "INSERT INTO wiki_revisions \
                      (page_id, title, body, tags, read_access, write_access, author_id, created_at) \
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz)",
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz) RETURNING id",
                 )
                 .bind(&document.id)
                 .bind(&revision.revision.title)
@@ -312,8 +416,11 @@ pub async fn import_legacy_wiki_pages_with_images(
                 .bind(&revision.revision.write_access)
                 .bind(&revision.revision.author_id)
                 .bind(&revision.created_at_utc)
-                .execute(&mut *transaction)
+                .fetch_one(&mut *transaction)
                 .await?;
+                for rule in &revision.revision.acl_rules {
+                    insert_revision_acl_rule(&mut transaction, revision_id, rule).await?;
+                }
             }
             report.revisions_inserted += prepared.revisions.len();
             continue;
@@ -354,6 +461,11 @@ pub async fn import_legacy_wiki_pages_with_images(
             transaction.rollback().await?;
             return Err(LegacyWikiDocumentImportError::Conflict { index: index + 1 });
         }
+        let existing_page_acl = load_page_acl_rules(&mut transaction, &document.id).await?;
+        if !acl_rules_match(&existing_page_acl, &document.acl_rules) {
+            transaction.rollback().await?;
+            return Err(LegacyWikiDocumentImportError::Conflict { index: index + 1 });
+        }
         let expected_image_refs = document
             .linked_image_hashes
             .iter()
@@ -388,7 +500,7 @@ pub async fn import_legacy_wiki_pages_with_images(
         }
         report.image_links_unchanged += existing_image_refs.len();
         let existing_revisions = sqlx::query(
-            "SELECT title, body, tags, read_access, write_access, author_id, \
+            "SELECT id, title, body, tags, read_access, write_access, author_id, \
              to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS') AS created \
              FROM wiki_revisions WHERE page_id = $1 ORDER BY created_at, id FOR UPDATE",
         )
@@ -400,6 +512,7 @@ pub async fn import_legacy_wiki_pages_with_images(
             return Err(LegacyWikiDocumentImportError::Conflict { index: index + 1 });
         }
         for (existing, revision) in existing_revisions.iter().zip(&prepared.revisions) {
+            let revision_id: i64 = existing.try_get("id")?;
             let existing_title: String = existing.try_get("title")?;
             let existing_body: String = existing.try_get("body")?;
             let existing_tags: Vec<String> = existing.try_get("tags")?;
@@ -418,6 +531,12 @@ pub async fn import_legacy_wiki_pages_with_images(
                 transaction.rollback().await?;
                 return Err(LegacyWikiDocumentImportError::Conflict { index: index + 1 });
             }
+            let existing_revision_acl =
+                load_revision_acl_rules(&mut transaction, revision_id).await?;
+            if !acl_rules_match(&existing_revision_acl, &revision.revision.acl_rules) {
+                transaction.rollback().await?;
+                return Err(LegacyWikiDocumentImportError::Conflict { index: index + 1 });
+            }
         }
         report.revisions_unchanged += prepared.revisions.len();
         report.unchanged += 1;
@@ -425,6 +544,182 @@ pub async fn import_legacy_wiki_pages_with_images(
 
     transaction.commit().await?;
     Ok(report)
+}
+
+async fn insert_page_acl_rule(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    page_id: &str,
+    rule: &ObjectAclRule,
+) -> Result<(), sqlx::Error> {
+    insert_acl_rule(
+        transaction,
+        "INSERT INTO wiki_page_acl_rules (page_id, right_code, access_mode, role_id, permission_id) \
+         VALUES ($1, $2, $3, $4, $5) RETURNING id",
+        "INSERT INTO wiki_page_acl_rule_users (rule_id, user_id) VALUES ($1, $2)",
+        page_id,
+        rule,
+    )
+    .await
+}
+
+async fn insert_revision_acl_rule(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    revision_id: i64,
+    rule: &ObjectAclRule,
+) -> Result<(), sqlx::Error> {
+    let rule_id: i64 = sqlx::query_scalar(
+        "INSERT INTO wiki_revision_acl_rules (revision_id, right_code, access_mode, role_id, permission_id) \
+         VALUES ($1, $2, $3, $4, $5) RETURNING id",
+    )
+    .bind(revision_id)
+    .bind(&rule.right)
+    .bind(access_mode_name(&rule.mode))
+    .bind(&rule.role_id)
+    .bind(&rule.permission_id)
+    .fetch_one(&mut **transaction)
+    .await?;
+    for user_id in &rule.user_ids {
+        sqlx::query("INSERT INTO wiki_revision_acl_rule_users (rule_id, user_id) VALUES ($1, $2)")
+            .bind(rule_id)
+            .bind(user_id)
+            .execute(&mut **transaction)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn insert_acl_rule(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    rule_sql: &'static str,
+    user_sql: &'static str,
+    object_id: &str,
+    rule: &ObjectAclRule,
+) -> Result<(), sqlx::Error> {
+    let rule_id: i64 = sqlx::query_scalar(rule_sql)
+        .bind(object_id)
+        .bind(&rule.right)
+        .bind(access_mode_name(&rule.mode))
+        .bind(&rule.role_id)
+        .bind(&rule.permission_id)
+        .fetch_one(&mut **transaction)
+        .await?;
+    for user_id in &rule.user_ids {
+        sqlx::query(user_sql)
+            .bind(rule_id)
+            .bind(user_id)
+            .execute(&mut **transaction)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn load_page_acl_rules(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    page_id: &str,
+) -> Result<Vec<ObjectAclRule>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT rules.right_code, rules.access_mode, rules.role_id, rules.permission_id, \
+                COALESCE(array_agg(targets.user_id ORDER BY targets.user_id) \
+                    FILTER (WHERE targets.user_id IS NOT NULL), ARRAY[]::text[]) AS user_ids \
+         FROM wiki_page_acl_rules AS rules \
+         LEFT JOIN wiki_page_acl_rule_users AS targets ON targets.rule_id = rules.id \
+         WHERE rules.page_id = $1 GROUP BY rules.id ORDER BY rules.right_code",
+    )
+    .bind(page_id)
+    .fetch_all(&mut **transaction)
+    .await?;
+    acl_rules_from_rows(rows)
+}
+
+async fn load_revision_acl_rules(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    revision_id: i64,
+) -> Result<Vec<ObjectAclRule>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT rules.right_code, rules.access_mode, rules.role_id, rules.permission_id, \
+                COALESCE(array_agg(targets.user_id ORDER BY targets.user_id) \
+                    FILTER (WHERE targets.user_id IS NOT NULL), ARRAY[]::text[]) AS user_ids \
+         FROM wiki_revision_acl_rules AS rules \
+         LEFT JOIN wiki_revision_acl_rule_users AS targets ON targets.rule_id = rules.id \
+         WHERE rules.revision_id = $1 GROUP BY rules.id ORDER BY rules.right_code",
+    )
+    .bind(revision_id)
+    .fetch_all(&mut **transaction)
+    .await?;
+    acl_rules_from_rows(rows)
+}
+
+fn acl_rules_from_rows(
+    rows: Vec<sqlx::postgres::PgRow>,
+) -> Result<Vec<ObjectAclRule>, sqlx::Error> {
+    rows.into_iter()
+        .map(|row| {
+            let mode: String = row.try_get("access_mode")?;
+            Ok(ObjectAclRule {
+                right: row.try_get("right_code")?,
+                mode: AccessMode::parse(&mode).ok_or_else(|| {
+                    sqlx::Error::Protocol("stored Wiki ACL mode is invalid".to_owned())
+                })?,
+                role_id: row.try_get("role_id")?,
+                permission_id: row.try_get("permission_id")?,
+                user_ids: row.try_get("user_ids")?,
+            })
+        })
+        .collect()
+}
+
+fn acl_rules_match(left: &[ObjectAclRule], right: &[ObjectAclRule]) -> bool {
+    let canonical = |rules: &[ObjectAclRule]| {
+        let mut rules = rules.to_vec();
+        for rule in &mut rules {
+            rule.user_ids.sort();
+            rule.user_ids.dedup();
+        }
+        rules.sort_by(|left, right| left.right.cmp(&right.right));
+        rules
+    };
+    canonical(left) == canonical(right)
+}
+
+fn validate_acl_rules(
+    rules: &[ObjectAclRule],
+    index: usize,
+    field: &'static str,
+) -> Result<(), LegacyWikiDocumentImportError> {
+    let mut rights = BTreeSet::new();
+    for rule in rules {
+        if !matches!(rule.right.as_str(), "r" | "w" | "x") || !rights.insert(&rule.right) {
+            return Err(invalid(index, field));
+        }
+        let valid_targets = match rule.mode {
+            AccessMode::Role => {
+                rule.permission_id.is_none()
+                    && rule.user_ids.is_empty()
+                    && rule.role_id.as_ref().is_none_or(|value| !value.is_empty())
+            }
+            AccessMode::Permission => {
+                rule.role_id.is_none()
+                    && rule.user_ids.is_empty()
+                    && rule
+                        .permission_id
+                        .as_ref()
+                        .is_none_or(|value| !value.is_empty())
+            }
+            AccessMode::Users => {
+                rule.role_id.is_none()
+                    && rule.permission_id.is_none()
+                    && rule.user_ids.iter().all(|value| !value.is_empty())
+                    && rule.user_ids.iter().collect::<BTreeSet<_>>().len() == rule.user_ids.len()
+            }
+            AccessMode::Private | AccessMode::Shared | AccessMode::Public | AccessMode::Inherit => {
+                rule.role_id.is_none() && rule.permission_id.is_none() && rule.user_ids.is_empty()
+            }
+        };
+        if !valid_targets {
+            return Err(invalid(index, field));
+        }
+    }
+    Ok(())
 }
 
 fn prepare_documents<'a>(
@@ -476,13 +771,10 @@ fn prepare_documents<'a>(
         if document.owner_id.is_empty() || document.author_id.is_empty() {
             return Err(invalid(index, "owner or author"));
         }
-        if !matches!(
-            (
-                document.read_access.as_str(),
-                document.write_access.as_str()
-            ),
-            ("private", "private") | ("shared", "shared")
-        ) {
+        validate_acl_rules(&document.acl_rules, index, "access")?;
+        if document.read_access != access_for_right(&document.acl_rules, "r")
+            || document.write_access != access_for_right(&document.acl_rules, "w")
+        {
             return Err(invalid(index, "access"));
         }
         if document.tags.len() > 100 {
@@ -521,13 +813,10 @@ fn prepare_documents<'a>(
             if revision.author_id.is_empty() {
                 return Err(invalid(index, "revision author"));
             }
-            if !matches!(
-                (
-                    revision.read_access.as_str(),
-                    revision.write_access.as_str()
-                ),
-                ("private", "private") | ("shared", "shared")
-            ) {
+            validate_acl_rules(&revision.acl_rules, index, "revision access")?;
+            if revision.read_access != access_for_right(&revision.acl_rules, "r")
+                || revision.write_access != access_for_right(&revision.acl_rules, "w")
+            {
                 return Err(invalid(index, "revision access"));
             }
             let mut revision_tags = BTreeSet::new();

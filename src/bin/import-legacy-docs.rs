@@ -109,7 +109,7 @@ async fn import_source(source: &str) -> Result<(), Box<dyn Error>> {
         setup_noops.user_setup_records
     );
     println!(
-        "only simple private/private and shared/shared Wiki page ACLs were imported; empty setup records were counted as response-equivalent no-ops but their storage/relations were not copied; non-Wiki Files objects, shares, other source entities, relationships, and unsupported histories remain unmigrated"
+        "supported Wiki page and revision ACL modes and targets were imported; empty setup records were counted as response-equivalent no-ops but their storage/relations were not copied; legacy Wiki share entities/links, non-Wiki Files objects, other source entities, relationships, and unsupported histories remain unmigrated"
     );
     pool.close().await;
     Ok(())

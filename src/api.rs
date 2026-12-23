@@ -4,7 +4,7 @@ use axum::{
     Extension, Json, Router,
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{
-        HeaderValue, StatusCode,
+        HeaderMap, HeaderValue, StatusCode,
         header::{
             CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE,
             X_CONTENT_TYPE_OPTIONS,
@@ -13,12 +13,13 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use keel_core::{AppState, AuthenticatedUser};
+use keel_core::{AppState, AuthenticatedUser, FILE_SHARE_KEY_HEADER};
 use keel_mod_files::{FileRef, FilesProvider};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::Row;
 
+mod acl;
 mod setup;
 mod write;
 
@@ -49,6 +50,7 @@ pub(crate) fn authenticated_routes(files: FilesProvider) -> Router<AppState> {
     Router::new()
         .route("/wiki/image/{id}", get(get_image))
         .route("/wiki/image/{id}/", get(get_image))
+        .merge(acl::routes())
         .layer(Extension(files))
 }
 
@@ -81,6 +83,7 @@ async fn get_image(
     Extension(user): Extension<AuthenticatedUser>,
     Extension(files): Extension<FilesProvider>,
     Path(path_id): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Response, Response> {
     let file_ref = FileRef::parse(&path_id).map_err(|_| StatusCode::NOT_FOUND.into_response())?;
     let metadata = files
@@ -99,7 +102,7 @@ async fn get_image(
         .map_err(|_| StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response())?;
 
     let page_rows = sqlx::query(
-        "SELECT page.owner_id, page.read_access \
+        "SELECT page.id, page.owner_id, page.read_access \
          FROM wiki_page_files AS image \
          JOIN wiki_pages AS page ON page.id = image.page_id \
          WHERE image.file_ref = $1",
@@ -113,9 +116,12 @@ async fn get_image(
     }
     let mut has_accessible_page = false;
     for row in page_rows {
-        let owner_id: Option<String> = row.try_get("owner_id").map_err(|_| unavailable())?;
-        let read_access: String = row.try_get("read_access").map_err(|_| unavailable())?;
-        if can_read(&user, owner_id.as_deref(), &read_access) {
+        let page_id: String = row.try_get("id").map_err(|_| unavailable())?;
+        let has_access =
+            acl::can_access_page(&state.pool, &page_id, &user, "r", share_key(&headers))
+                .await
+                .map_err(|_| unavailable())?;
+        if has_access {
             has_accessible_page = true;
             break;
         }
@@ -217,9 +223,12 @@ async fn list_pages(
     for row in rows {
         let id: String = row.try_get("id").map_err(|_| unavailable())?;
         let title: String = row.try_get("title").map_err(|_| unavailable())?;
+        let can_read = acl::can_access_page(&state.pool, &id, &user, "r", None)
+            .await
+            .map_err(|_| unavailable())?;
         let owner_id: Option<String> = row.try_get("owner_id").map_err(|_| unavailable())?;
         let read_access: String = row.try_get("read_access").map_err(|_| unavailable())?;
-        if !can_read(&user, owner_id.as_deref(), &read_access) {
+        if !can_read {
             continue;
         }
         pages.push(json!({
@@ -300,9 +309,10 @@ async fn page_titles(
     for row in rows {
         let id: String = row.try_get("id").map_err(|_| unavailable())?;
         let title: String = row.try_get("title").map_err(|_| unavailable())?;
-        let owner_id: Option<String> = row.try_get("owner_id").map_err(|_| unavailable())?;
-        let read_access: String = row.try_get("read_access").map_err(|_| unavailable())?;
-        if can_read(&user, owner_id.as_deref(), &read_access) {
+        let can_read = acl::can_access_page(&state.pool, &id, &user, "r", None)
+            .await
+            .map_err(|_| unavailable())?;
+        if can_read {
             titles.push(json!({"id": id, "title": effective_title(&id, &title)}));
         }
     }
@@ -360,10 +370,13 @@ async fn search_pages(
         let body: String = row.try_get("body").map_err(|_| unavailable())?;
         let tags: Vec<String> = row.try_get("tags").map_err(|_| unavailable())?;
         let owner_id: Option<String> = row.try_get("owner_id").map_err(|_| unavailable())?;
-        let author_id: Option<String> = row.try_get("author_id").map_err(|_| unavailable())?;
         let read_access: String = row.try_get("read_access").map_err(|_| unavailable())?;
+        let author_id: Option<String> = row.try_get("author_id").map_err(|_| unavailable())?;
+        let can_read = acl::can_access_page(&state.pool, &id, &user, "r", None)
+            .await
+            .map_err(|_| unavailable())?;
         let modified: String = row.try_get("modified").map_err(|_| unavailable())?;
-        if !can_read(&user, owner_id.as_deref(), &read_access)
+        if !can_read
             || author_filter.as_ref().is_some_and(|ids| {
                 author_id
                     .as_deref()
@@ -395,6 +408,7 @@ async fn get_page(
     State(state): State<AppState>,
     Extension(user): Extension<AuthenticatedUser>,
     Path(path_id): Path<String>,
+    headers: HeaderMap,
     Query(query): Query<PageQuery>,
 ) -> Result<Json<Value>, Response> {
     let id = normalize_page_id(&path_id);
@@ -430,28 +444,23 @@ async fn get_page(
     let Some(row) = row else {
         return Ok(Json(null_page(&id)));
     };
-    let owner_id: Option<String> = row.try_get("owner_id").map_err(|_| unavailable())?;
-    let read_access: String = row.try_get("read_access").map_err(|_| unavailable())?;
-    let write_access: String = row.try_get("write_access").map_err(|_| unavailable())?;
-    if !can_read(&user, owner_id.as_deref(), &read_access) {
+    let can_read = acl::can_access_page(&state.pool, &id, &user, "r", share_key(&headers))
+        .await
+        .map_err(|_| unavailable())?;
+    if !can_read {
         return Err((
             StatusCode::FORBIDDEN,
             Json(json!({"error": "Wiki page access denied"})),
         )
             .into_response());
     }
+    let can_write = acl::can_access_page(&state.pool, &id, &user, "w", share_key(&headers))
+        .await
+        .map_err(|_| unavailable())?;
     let rights = format!(
         "{}{}",
-        if can_read(&user, owner_id.as_deref(), &read_access) {
-            "r"
-        } else {
-            ""
-        },
-        if can_write(&user, owner_id.as_deref(), &write_access) {
-            "w"
-        } else {
-            ""
-        }
+        if can_read { "r" } else { "" },
+        if can_write { "w" } else { "" }
     );
     let active_title: String = row.try_get("title").map_err(|_| unavailable())?;
     let active_body: String = row.try_get("body").map_err(|_| unavailable())?;
@@ -550,6 +559,12 @@ async fn get_page(
     })))
 }
 
+fn share_key(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(FILE_SHARE_KEY_HEADER)
+        .and_then(|value| value.to_str().ok())
+}
+
 fn null_page(id: &str) -> Value {
     json!({
         "id": id,
@@ -634,30 +649,6 @@ fn id_to_title(id: &str) -> String {
             first.to_uppercase().collect::<String>() + &characters.as_str().replace('-', " ")
         })
         .unwrap_or_default()
-}
-
-fn can_read(user: &AuthenticatedUser, owner_id: Option<&str>, access: &str) -> bool {
-    user.permissions
-        .iter()
-        .any(|permission| permission == "admin")
-        || owner_id == Some(user.id.as_str())
-        || match access {
-            "public" => true,
-            "shared" => user.id != "guest",
-            _ => false,
-        }
-}
-
-fn can_write(user: &AuthenticatedUser, owner_id: Option<&str>, access: &str) -> bool {
-    user.permissions
-        .iter()
-        .any(|permission| permission == "admin")
-        || owner_id == Some(user.id.as_str())
-        || match access {
-            "public" => true,
-            "shared" => user.id != "guest",
-            _ => false,
-        }
 }
 
 async fn search_author_filter(

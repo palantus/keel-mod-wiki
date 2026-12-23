@@ -14,6 +14,8 @@ use keel_mod_wiki::{
 };
 use sqlx::{Row, postgres::PgPoolOptions};
 
+type StoredAclRule = (String, String, Option<String>, Option<String>, Vec<String>);
+
 fn synthetic_snapshot(
     page_id: &str,
     owner_id: &str,
@@ -153,6 +155,38 @@ async fn imports_private_user_documents_idempotently_and_preserves_page_state() 
         (first.revisions_inserted, first.revisions_unchanged),
         (1, 0)
     );
+    let page_acl = sqlx::query_as::<_, (String, String)>(
+        "SELECT right_code, access_mode FROM wiki_page_acl_rules \
+         WHERE page_id = $1 ORDER BY right_code",
+    )
+    .bind(&page_id)
+    .fetch_all(&pool)
+    .await
+    .expect("imported page ACL rules must be readable");
+    assert_eq!(
+        page_acl,
+        [
+            ("r".to_owned(), "private".to_owned()),
+            ("w".to_owned(), "private".to_owned())
+        ]
+    );
+    let revision_acl = sqlx::query_as::<_, (String, String)>(
+        "SELECT rules.right_code, rules.access_mode \
+         FROM wiki_revision_acl_rules AS rules \
+         JOIN wiki_revisions AS revisions ON revisions.id = rules.revision_id \
+         WHERE revisions.page_id = $1 ORDER BY rules.right_code",
+    )
+    .bind(&page_id)
+    .fetch_all(&pool)
+    .await
+    .expect("imported revision ACL rules must be readable");
+    assert_eq!(
+        revision_acl,
+        [
+            ("r".to_owned(), "private".to_owned()),
+            ("w".to_owned(), "private".to_owned())
+        ]
+    );
     let second = import_legacy_wiki_pages(&pool, &documents).await.unwrap();
     assert_eq!((second.inserted, second.unchanged), (0, 1));
     assert_eq!(
@@ -287,6 +321,133 @@ async fn imports_private_user_documents_idempotently_and_preserves_page_state() 
         !missing_owner_page_exists,
         "missing users must fail before writes"
     );
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; set TEST_DATABASE_URL and run with --ignored"]
+async fn imports_full_page_and_revision_acl_rules_and_rejects_acl_conflicts() {
+    let database_url = env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL must be set");
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url)
+        .await
+        .expect("test database must be available");
+    let modules = [keel_mod_files::module_definition(), module_definition()];
+    run_migrations_with_modules(&pool, &modules, &["files".to_owned(), "wiki".to_owned()])
+        .await
+        .expect("Core and Wiki migrations");
+
+    let suffix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock is after the Unix epoch")
+        .as_nanos();
+    let page_id = format!("legacy-acl-page-{suffix}");
+    let owner_id = format!("legacy-acl-owner-{suffix}");
+    let author_id = format!("legacy-acl-author-{suffix}");
+    let reader_id = format!("legacy-acl-reader-{suffix}");
+    sqlx::query("INSERT INTO users (id, name) VALUES ($1, $1), ($2, $2), ($3, $3)")
+        .bind(&owner_id)
+        .bind(&author_id)
+        .bind(&reader_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let mut snapshot = synthetic_snapshot(&page_id, &owner_id, &author_id);
+    snapshot.properties.get_mut(&1).unwrap().insert(
+        "acl".to_owned(),
+        Bson::String("r:role:wiki;w:permission:wiki.edit;x:public".to_owned()),
+    );
+    add_revision(&mut snapshot, &page_id);
+    snapshot.properties.get_mut(&12).unwrap().insert(
+        "acl".to_owned(),
+        Bson::String(format!("r:users:{reader_id};w:permission:wiki.read")),
+    );
+    let documents = extract_legacy_wiki_pages(&snapshot).unwrap();
+
+    let first = import_legacy_wiki_pages(&pool, &documents).await.unwrap();
+    assert_eq!((first.inserted, first.revisions_inserted), (1, 1));
+    let page_rules: Vec<StoredAclRule> = sqlx::query_as(
+        "SELECT rules.right_code, rules.access_mode, rules.role_id, rules.permission_id, \
+                    COALESCE(array_agg(targets.user_id ORDER BY targets.user_id) \
+                        FILTER (WHERE targets.user_id IS NOT NULL), ARRAY[]::text[]) \
+             FROM wiki_page_acl_rules AS rules \
+             LEFT JOIN wiki_page_acl_rule_users AS targets ON targets.rule_id = rules.id \
+             WHERE rules.page_id = $1 GROUP BY rules.id ORDER BY rules.right_code",
+    )
+    .bind(&page_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        page_rules,
+        vec![
+            (
+                "r".to_owned(),
+                "role".to_owned(),
+                Some("wiki".to_owned()),
+                None,
+                vec![]
+            ),
+            (
+                "w".to_owned(),
+                "permission".to_owned(),
+                None,
+                Some("wiki.edit".to_owned()),
+                vec![]
+            ),
+            ("x".to_owned(), "public".to_owned(), None, None, vec![]),
+        ]
+    );
+    let revision_rules: Vec<StoredAclRule> = sqlx::query_as(
+        "SELECT rules.right_code, rules.access_mode, rules.role_id, rules.permission_id, \
+                    COALESCE(array_agg(targets.user_id ORDER BY targets.user_id) \
+                        FILTER (WHERE targets.user_id IS NOT NULL), ARRAY[]::text[]) \
+             FROM wiki_revision_acl_rules AS rules \
+             JOIN wiki_revisions AS revisions ON revisions.id = rules.revision_id \
+             LEFT JOIN wiki_revision_acl_rule_users AS targets ON targets.rule_id = rules.id \
+             WHERE revisions.page_id = $1 GROUP BY rules.id ORDER BY rules.right_code",
+    )
+    .bind(&page_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        revision_rules,
+        vec![
+            (
+                "r".to_owned(),
+                "users".to_owned(),
+                None,
+                None,
+                vec![reader_id]
+            ),
+            (
+                "w".to_owned(),
+                "permission".to_owned(),
+                None,
+                Some("wiki.read".to_owned()),
+                vec![]
+            ),
+        ]
+    );
+    let second = import_legacy_wiki_pages(&pool, &documents).await.unwrap();
+    assert_eq!((second.inserted, second.unchanged), (0, 1));
+
+    sqlx::query(
+        "UPDATE wiki_page_acl_rules SET access_mode = 'private', role_id = NULL \
+         WHERE page_id = $1 AND right_code = 'r'",
+    )
+    .bind(&page_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let conflict = import_legacy_wiki_pages(&pool, &documents).await;
+    assert!(matches!(
+        conflict,
+        Err(LegacyWikiDocumentImportError::Conflict { index: 1 })
+    ));
     pool.close().await;
 }
 

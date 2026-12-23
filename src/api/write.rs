@@ -1,17 +1,17 @@
 use axum::{
     Extension, Json, Router,
     extract::{DefaultBodyLimit, Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::Response,
     routing::{delete, patch, post},
 };
-use keel_core::{AppState, AuthenticatedUser};
+use keel_core::{AppState, AuthenticatedUser, FILE_SHARE_KEY_HEADER};
 use keel_mod_files::{FileRef, FilesProvider};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::Row;
 
-use super::{api_error, can_write, id_to_title, normalize_page_id, render_body, unavailable};
+use super::{api_error, id_to_title, normalize_page_id, render_body, unavailable};
 
 #[cfg(test)]
 mod image_reference_tests {
@@ -83,17 +83,20 @@ async fn save_page(
     Extension(user): Extension<AuthenticatedUser>,
     Extension(files): Extension<FilesProvider>,
     Path(path_id): Path<String>,
+    headers: HeaderMap,
     Json(request): Json<WritePageRequest>,
 ) -> Result<Json<Value>, Response> {
     let id = normalize_page_id(&path_id);
     if id.is_empty() || id.len() > 255 {
         return Err(api_error(StatusCode::BAD_REQUEST, "Invalid Wiki page id"));
     }
-    if request.acl.is_some() {
-        return Err(api_error(
-            StatusCode::NOT_IMPLEMENTED,
-            "Custom Wiki ACL updates are not supported yet",
-        ));
+    let requested_acl = match request.acl.as_ref() {
+        Some(Value::String(source)) if !source.is_empty() => Some(source.clone()),
+        Some(Value::String(_)) | None => None,
+        Some(_) => return Err(api_error(StatusCode::BAD_REQUEST, "Invalid Wiki ACL")),
+    };
+    if let Some(source) = requested_acl.as_deref() {
+        super::acl::parse_acl(None, Some(source))?;
     }
     if request
         .body
@@ -137,10 +140,23 @@ async fn save_page(
     .await
     .map_err(|_| unavailable())?;
 
+    let requested_access = request.access.clone();
+    let page_was_present = current.is_some();
     let (title, body, tags, read_access, write_access, owner_data) = if let Some(row) = current {
         let owner_id: Option<String> = row.try_get("owner_id").map_err(|_| unavailable())?;
         let write_access: String = row.try_get("write_access").map_err(|_| unavailable())?;
-        if !can_write(&user, owner_id.as_deref(), &write_access) {
+        let can_write = super::acl::can_access_page(
+            &state.pool,
+            &id,
+            &user,
+            "w",
+            headers
+                .get(FILE_SHARE_KEY_HEADER)
+                .and_then(|value| value.to_str().ok()),
+        )
+        .await
+        .map_err(|_| unavailable())?;
+        if !can_write {
             return Err(api_error(StatusCode::FORBIDDEN, "Wiki page access denied"));
         }
         let old_body: String = row.try_get("body").map_err(|_| unavailable())?;
@@ -149,16 +165,19 @@ async fn save_page(
             .as_ref()
             .is_some_and(|new_body| new_body != &old_body)
         {
-            sqlx::query(
+            let revision_id: i64 = sqlx::query_scalar(
                 "INSERT INTO wiki_revisions \
                  (page_id, title, body, tags, read_access, write_access, author_id) \
                  SELECT id, title, body, tags, read_access, write_access, author_id \
-                 FROM wiki_pages WHERE id = $1",
+                 FROM wiki_pages WHERE id = $1 RETURNING id",
             )
             .bind(&id)
-            .execute(&mut *transaction)
+            .fetch_one(&mut *transaction)
             .await
             .map_err(|_| unavailable())?;
+            copy_page_acl_to_revision(&mut transaction, &id, revision_id)
+                .await
+                .map_err(|_| unavailable())?;
         }
         let old_title: String = row.try_get("title").map_err(|_| unavailable())?;
         let title = request.title.unwrap_or(old_title);
@@ -216,6 +235,7 @@ async fn save_page(
     };
 
     let (owner_id, author_id) = owner_data;
+    let acl_owner_id = owner_id.as_deref().unwrap_or(&user.id).to_owned();
     let image_refs = image_file_refs(&body)
         .map_err(|_| api_error(StatusCode::BAD_REQUEST, "Too many Wiki image references"))?;
     let mut active_image_refs = Vec::with_capacity(image_refs.len());
@@ -249,6 +269,27 @@ async fn save_page(
     if result.rows_affected() == 0 {
         return Err(api_error(StatusCode::CONFLICT, "Wiki page already exists"));
     }
+    if let Some(source) = requested_acl.as_deref() {
+        super::acl::apply_acl_string(&mut transaction, &id, &acl_owner_id, source)
+            .await
+            .map_err(|_| unavailable())?;
+    } else if !page_was_present {
+        if let Some(access) = requested_access.as_deref() {
+            let acl_text = format!("r:{access};w:private");
+            super::acl::apply_acl_string(&mut transaction, &id, &acl_owner_id, &acl_text)
+                .await
+                .map_err(|_| unavailable())?;
+        } else {
+            super::acl::apply_user_default(&mut transaction, &id, &user.id)
+                .await
+                .map_err(|_| unavailable())?;
+        }
+    } else if let Some(access) = requested_access.as_deref() {
+        let acl_text = format!("r:{access};w:private");
+        super::acl::apply_acl_string(&mut transaction, &id, &acl_owner_id, &acl_text)
+            .await
+            .map_err(|_| unavailable())?;
+    }
     sqlx::query("DELETE FROM wiki_page_files WHERE page_id = $1")
         .bind(&id)
         .execute(&mut *transaction)
@@ -278,6 +319,37 @@ async fn save_page(
         "body": body,
         "html": render_body(&body)
     })))
+}
+
+async fn copy_page_acl_to_revision(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    page_id: &str,
+    revision_id: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO wiki_revision_acl_rules \
+         (revision_id, right_code, access_mode, role_id, permission_id) \
+         SELECT $2, right_code, access_mode, role_id, permission_id \
+         FROM wiki_page_acl_rules WHERE page_id = $1",
+    )
+    .bind(page_id)
+    .bind(revision_id)
+    .execute(&mut **transaction)
+    .await?;
+    sqlx::query(
+        "INSERT INTO wiki_revision_acl_rule_users (rule_id, user_id) \
+         SELECT revision_rules.id, page_targets.user_id \
+         FROM wiki_page_acl_rules AS page_rules \
+         JOIN wiki_page_acl_rule_users AS page_targets ON page_targets.rule_id = page_rules.id \
+         JOIN wiki_revision_acl_rules AS revision_rules \
+           ON revision_rules.revision_id = $2 AND revision_rules.right_code = page_rules.right_code \
+         WHERE page_rules.page_id = $1",
+    )
+    .bind(page_id)
+    .bind(revision_id)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
 }
 
 fn image_file_refs(body: &str) -> Result<Vec<FileRef>, ImageReferenceError> {
@@ -374,17 +446,18 @@ async fn delete_page(
         ));
     }
     let id = normalize_page_id(&path_id);
-    let row = sqlx::query("SELECT owner_id, write_access FROM wiki_pages WHERE id = $1")
+    let row = sqlx::query("SELECT 1 FROM wiki_pages WHERE id = $1")
         .bind(&id)
         .fetch_optional(&state.pool)
         .await
         .map_err(|_| unavailable())?;
-    let Some(row) = row else {
+    let Some(_) = row else {
         return Ok(Json(true));
     };
-    let owner_id: Option<String> = row.try_get("owner_id").map_err(|_| unavailable())?;
-    let write_access: String = row.try_get("write_access").map_err(|_| unavailable())?;
-    if !can_write(&user, owner_id.as_deref(), &write_access) {
+    let can_write = super::acl::can_access_page(&state.pool, &id, &user, "w", None)
+        .await
+        .map_err(|_| unavailable())?;
+    if !can_write {
         return Err(api_error(StatusCode::FORBIDDEN, "Wiki page access denied"));
     }
     sqlx::query("DELETE FROM wiki_pages WHERE id = $1")
@@ -433,17 +506,18 @@ async fn update_tag(
     } else {
         format!("user-{tag}")
     };
-    let row = sqlx::query("SELECT owner_id, write_access FROM wiki_pages WHERE id = $1")
+    let row = sqlx::query("SELECT 1 FROM wiki_pages WHERE id = $1")
         .bind(&id)
         .fetch_optional(&state.pool)
         .await
         .map_err(|_| unavailable())?;
-    let Some(row) = row else {
+    let Some(_) = row else {
         return Err(api_error(StatusCode::NOT_FOUND, "Wiki page does not exist"));
     };
-    let owner_id: Option<String> = row.try_get("owner_id").map_err(|_| unavailable())?;
-    let write_access: String = row.try_get("write_access").map_err(|_| unavailable())?;
-    if !can_write(&user, owner_id.as_deref(), &write_access) {
+    let can_write = super::acl::can_access_page(&state.pool, &id, &user, "w", None)
+        .await
+        .map_err(|_| unavailable())?;
+    if !can_write {
         return Err(api_error(StatusCode::FORBIDDEN, "Wiki page access denied"));
     }
     if add {
@@ -483,8 +557,10 @@ async fn clear_revisions(
         return Err(api_error(StatusCode::NOT_FOUND, "Page doesn't exist"));
     };
     let owner_id: Option<String> = row.try_get("owner_id").map_err(|_| unavailable())?;
-    let write_access: String = row.try_get("write_access").map_err(|_| unavailable())?;
-    if !can_write(&user, owner_id.as_deref(), &write_access) {
+    let can_write = super::acl::can_access_page(&state.pool, &id, &user, "w", None)
+        .await
+        .map_err(|_| unavailable())?;
+    if !can_write {
         return Err(api_error(StatusCode::FORBIDDEN, "Wiki page access denied"));
     }
     let is_admin = user

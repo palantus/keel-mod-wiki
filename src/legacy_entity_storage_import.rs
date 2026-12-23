@@ -1,7 +1,13 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 
 use bson::Bson;
-use keel_core::{LegacyEntityStorageRelation, LegacyEntityStorageSnapshot};
+use keel_core::{
+    AccessMode, LegacyEntityStorageRelation, LegacyEntityStorageSnapshot, ObjectAclRule,
+    parse_legacy_object_acl,
+};
 use keel_mod_files::FileRef;
 
 mod db;
@@ -12,8 +18,9 @@ pub use db::{
 };
 
 const ALLOWED_PROPERTIES: &[&str] = &["acl", "body", "created", "html", "id", "modified", "title"];
+const DEFAULT_WIKI_ACL: &str = "r:shared;w:shared";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LegacyWikiDocumentSnapshot {
     pub id: String,
     pub title: String,
@@ -24,24 +31,48 @@ pub struct LegacyWikiDocumentSnapshot {
     pub revisions: Vec<LegacyWikiRevisionSnapshot>,
     pub owner_id: String,
     pub author_id: String,
+    pub acl_rules: Vec<ObjectAclRule>,
     pub read_access: String,
     pub write_access: String,
     pub created: String,
     pub modified: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl fmt::Debug for LegacyWikiDocumentSnapshot {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LegacyWikiDocumentSnapshot")
+            .field("tag_count", &self.tags.len())
+            .field("linked_image_count", &self.linked_image_hashes.len())
+            .field("revision_count", &self.revisions.len())
+            .field("acl_rule_count", &self.acl_rules.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct LegacyWikiRevisionSnapshot {
     pub title: String,
     pub body: String,
     pub tags: Vec<String>,
     pub author_id: String,
+    pub acl_rules: Vec<ObjectAclRule>,
     pub read_access: String,
     pub write_access: String,
     pub modified: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl fmt::Debug for LegacyWikiRevisionSnapshot {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LegacyWikiRevisionSnapshot")
+            .field("tag_count", &self.tags.len())
+            .field("acl_rule_count", &self.acl_rules.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct LegacyWikiImageSnapshot {
     pub storage_id: u64,
     pub hash: String,
@@ -51,6 +82,15 @@ pub struct LegacyWikiImageSnapshot {
     pub owner_id: String,
     pub created: String,
     pub has_blob_payload: bool,
+}
+
+impl fmt::Debug for LegacyWikiImageSnapshot {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LegacyWikiImageSnapshot")
+            .field("has_blob_payload", &self.has_blob_payload)
+            .finish()
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -147,8 +187,8 @@ pub fn inspect_legacy_wiki_setup_noops(
     Ok(report)
 }
 
-fn invalid_setup(storage_id: u64, field: &str) -> String {
-    format!("legacy Wiki setup record {storage_id} has invalid {field}")
+fn invalid_setup(_storage_id: u64, field: &str) -> String {
+    format!("legacy Wiki setup record has invalid {field}")
 }
 
 /// Extract simple legacy Wiki page shapes supported by the importer.
@@ -274,12 +314,14 @@ pub fn extract_legacy_wiki_pages(
             return Err(invalid(*storage_id, "id"));
         }
 
-        let acl = string_property(snapshot, *storage_id, "acl")?;
-        let (read_access, write_access) = match acl {
-            "r:private;w:private" => ("private", "private"),
-            "r:shared;w:shared" => ("shared", "shared"),
-            _ => return Err(invalid(*storage_id, "acl")),
+        let acl = match properties.get("acl") {
+            None => "",
+            Some(Bson::String(acl)) => acl,
+            Some(_) => return Err(invalid(*storage_id, "acl")),
         };
+        let acl_rules = parse_acl_rules(*storage_id, acl)?;
+        let read_access = access_for_right(&acl_rules, "r");
+        let write_access = access_for_right(&acl_rules, "w");
 
         let mut tags = source_tags
             .iter()
@@ -328,6 +370,7 @@ pub fn extract_legacy_wiki_pages(
             revisions,
             owner_id: related_user_id(snapshot, *storage_id, "owner")?,
             author_id: related_user_id(snapshot, *storage_id, "author")?,
+            acl_rules,
             read_access: read_access.to_owned(),
             write_access: write_access.to_owned(),
             created,
@@ -607,11 +650,14 @@ fn extract_legacy_wiki_revision(
     if string_property(snapshot, revision_storage_id, "id")? != page_id {
         return Err(invalid(revision_storage_id, "id"));
     }
-    let (read_access, write_access) = match string_property(snapshot, revision_storage_id, "acl")? {
-        "r:private;w:private" => ("private", "private"),
-        "r:shared;w:shared" => ("shared", "shared"),
-        _ => return Err(invalid(revision_storage_id, "acl")),
+    let acl = match properties.get("acl") {
+        None => "",
+        Some(Bson::String(acl)) => acl,
+        Some(_) => return Err(invalid(revision_storage_id, "acl")),
     };
+    let acl_rules = parse_acl_rules(revision_storage_id, acl)?;
+    let read_access = access_for_right(&acl_rules, "r");
+    let write_access = access_for_right(&acl_rules, "w");
     let created = string_property(snapshot, revision_storage_id, "created")?.to_owned();
     let modified = match properties.get("modified") {
         Some(Bson::String(value)) => value.clone(),
@@ -627,6 +673,7 @@ fn extract_legacy_wiki_revision(
             body: string_property(snapshot, revision_storage_id, "body")?.to_owned(),
             tags: user_tags,
             author_id,
+            acl_rules,
             read_access: read_access.to_owned(),
             write_access: write_access.to_owned(),
             modified,
@@ -663,6 +710,32 @@ fn legacy_image_url_ranges(body: &str) -> Vec<(std::ops::Range<usize>, &str)> {
         search_from = url_end.saturating_add(1).min(body.len());
     }
     ranges
+}
+
+fn parse_acl_rules(storage_id: u64, source: &str) -> Result<Vec<ObjectAclRule>, String> {
+    parse_legacy_object_acl(None, Some(source), DEFAULT_WIKI_ACL)
+        .map(|acl| acl.rules)
+        .map_err(|_| invalid(storage_id, "acl"))
+}
+
+fn access_for_right(rules: &[ObjectAclRule], right: &str) -> &'static str {
+    rules
+        .iter()
+        .find(|rule| rule.right == right)
+        .map(|rule| access_mode_name(&rule.mode))
+        .unwrap_or("private")
+}
+
+fn access_mode_name(mode: &AccessMode) -> &'static str {
+    match mode {
+        AccessMode::Private => "private",
+        AccessMode::Shared => "shared",
+        AccessMode::Public => "public",
+        AccessMode::Role => "role",
+        AccessMode::Permission => "permission",
+        AccessMode::Users => "users",
+        AccessMode::Inherit => "inherit",
+    }
 }
 
 fn related_user_id(
@@ -709,6 +782,6 @@ fn string_property<'a>(
         .ok_or_else(|| invalid(storage_id, property))
 }
 
-fn invalid(storage_id: u64, field: &str) -> String {
-    format!("legacy Wiki page {storage_id} has invalid {field}")
+fn invalid(_storage_id: u64, field: &str) -> String {
+    format!("legacy Wiki page has invalid {field}")
 }

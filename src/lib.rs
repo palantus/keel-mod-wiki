@@ -2,6 +2,7 @@ use keel_core::{DataTypeDefinition, ModuleDefinition};
 use keel_mod_files::FilesProvider;
 use std::sync::LazyLock;
 
+mod acl;
 mod api;
 mod legacy_entity_storage_import;
 
