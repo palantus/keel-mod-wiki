@@ -31,6 +31,7 @@ pub fn module_definition() -> ModuleDefinition {
 /// Register Wiki around the same Files provider supplied to the Files module.
 pub fn module_definition_with_files_provider(files: FilesProvider) -> ModuleDefinition {
     ModuleDefinition::new("wiki", MANIFEST_YAML, api::open_routes(), None)
+        .with_version(env!("CARGO_PKG_VERSION"))
         .with_authenticated_routes(api::authenticated_routes(files.clone()))
         .requires_module("files")
         .with_permission_routes("wiki.read", api::read_routes())
