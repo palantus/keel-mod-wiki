@@ -1,0 +1,527 @@
+paths:
+  /wiki/generate-id:
+    post:
+      operationId: wikiGenerateId
+      description: Open to unauthenticated callers; normalizes id and optionally appends a numeric suffix to make it unused.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id]
+              properties:
+                id: {type: string}
+                ensureNew: {type: boolean}
+      responses:
+        '200':
+          description: Generated normalized ID as a JSON string.
+          content:
+            application/json:
+              schema: {type: string}
+        '400': {description: Normalized ID is empty.}
+        '503': {description: Wiki service unavailable.}
+  /wiki:
+    get:
+      operationId: wikiListPages
+      description: Requires wiki.read; returns only pages readable under page ACLs.
+      responses:
+        '200':
+          description: Readable page summaries.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/WikiPageSummary'}
+  /wiki/exists:
+    get:
+      operationId: wikiPageExists
+      description: Requires wiki.read at router level. Reports existence without ACL filtering.
+      parameters:
+        - {name: id, in: query, required: true, schema: {type: string}}
+      responses:
+        '200': {description: Existence boolean., content: {application/json: {schema: {type: boolean}}}}
+  /wiki/titles:
+    get:
+      operationId: wikiPageTitles
+      description: Requires wiki.read and filters out pages caller cannot read. ids is a comma-separated list (maximum 100 unique IDs).
+      parameters:
+        - {name: ids, in: query, required: true, schema: {type: string}}
+      responses:
+        '200':
+          description: Readable ID/title pairs.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/WikiTitle'}
+        '400': {description: Invalid or excessive title lookup request.}
+  /wiki/search:
+    get:
+      operationId: wikiSearchPages
+      description: Requires wiki.read; results are filtered by page read ACL. Empty filter returns an empty array.
+      parameters:
+        - {name: filter, in: query, required: false, schema: {type: string}}
+      responses:
+        '200':
+          description: Matching readable pages.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/WikiSearchResult'}
+        '400': {description: Filter is too long.}
+        '503': {description: Search candidate limit exceeded or service unavailable.}
+  /wiki/{id}:
+    parameters:
+      - {name: id, in: path, required: true, schema: {type: string}}
+    get:
+      operationId: wikiGetPage
+      description: Requires wiki.read. Page-level read ACL applies; X-File-Share-Key may grant access. revision selects a page revision. A missing page returns the null-page representation, not 404.
+      parameters:
+        - {name: revision, in: query, required: false, schema: {type: integer, format: int64}}
+        - {name: X-File-Share-Key, in: header, required: false, schema: {type: string}}
+      responses:
+        '200': {description: Page or null-page representation., content: {application/json: {schema: {$ref: '#/components/schemas/WikiPage'}}}}
+        '403': {description: Existing page is not readable.}
+        '503': {description: Wiki service unavailable.}
+    patch:
+      operationId: wikiSavePage
+      description: Requires wiki.edit. Existing pages require page write ACL (or X-File-Share-Key); new pages additionally require wiki.create or admin. Fields are partial; tags accept either comma-separated string or string array. Body limit is approximately 1 MB.
+      parameters:
+        - {name: X-File-Share-Key, in: header, required: false, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/WikiWritePage'}
+      responses:
+        '200': {description: Saved page projection., content: {application/json: {schema: {$ref: '#/components/schemas/WikiSavedPage'}}}}
+        '400': {description: Invalid ID, tags, ACL, or access mode.}
+        '403': {description: Page write denied or caller lacks wiki.create for new page.}
+        '409': {description: Page ID already exists under another owner.}
+        '413': {description: Page body too large.}
+        '503': {description: Wiki service unavailable.}
+    delete:
+      operationId: wikiDeletePage
+      description: Requires wiki.edit and page write ACL. Missing page is idempotent success.
+      responses:
+        '200': {description: JSON boolean true., content: {application/json: {schema: {type: boolean}}}}
+        '403': {description: Signed-in caller required or page write denied.}
+  /wiki/{id}/tags/{tag}:
+    parameters:
+      - {name: id, in: path, required: true, schema: {type: string}}
+      - {name: tag, in: path, required: true, schema: {type: string}}
+    post:
+      operationId: wikiAddTag
+      description: Requires wiki.edit and page write ACL.
+      responses:
+        '200': {description: Success object., content: {application/json: {schema: {$ref: '#/components/schemas/WikiSuccess'}}}}
+        '400': {description: Invalid tag.}
+        '403': {description: Page write denied.}
+        '404': {description: Page not found.}
+    delete:
+      operationId: wikiRemoveTag
+      description: Requires wiki.edit and page write ACL.
+      responses:
+        '200': {description: Success object., content: {application/json: {schema: {$ref: '#/components/schemas/WikiSuccess'}}}}
+        '400': {description: Invalid tag.}
+        '403': {description: Page write denied.}
+        '404': {description: Page not found.}
+  /wiki/{id}/revisions:
+    delete:
+      operationId: wikiClearRevisions
+      description: Requires wiki.edit, page write ACL, and page ownership (or admin).
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+      responses:
+        '200': {description: Success object., content: {application/json: {schema: {$ref: '#/components/schemas/WikiSuccess'}}}}
+        '403': {description: Page write or owner/admin requirement failed.}
+        '404': {description: Page not found.}
+  /wiki/image/{id}:
+    get:
+      operationId: wikiGetImage
+      description: Requires an authenticated profile but not global wiki.read; page-level read ACL or X-File-Share-Key must grant access. Streams image content with its stored MIME type.
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+        - {name: X-File-Share-Key, in: header, required: false, schema: {type: string}}
+      responses:
+        '200':
+          description: Inline image bytes; content type is the stored image MIME type.
+          content:
+            image/*:
+              schema: {type: string, format: binary}
+        '403': {description: No readable page references the image.}
+        '404': {description: Image or page reference not found.}
+        '415': {description: Referenced file is not an image.}
+        '503': {description: Files or Wiki service unavailable.}
+  /wiki/setup:
+    get:
+      operationId: wikiReadSetup
+      description: Requires wiki.setup. Current setup response is an empty object.
+      responses:
+        '200': {description: Empty setup object., content: {application/json: {schema: {type: object, maxProperties: 0}}}}
+    patch:
+      operationId: wikiUpdateSetup
+      description: Requires wiki.setup. Accepts JSON but currently ignores its shape and returns true.
+      requestBody:
+        required: true
+        content:
+          application/json: {schema: {description: Accepts any JSON value; the handler ignores its shape.}}
+      responses:
+        '200': {description: JSON true., content: {application/json: {schema: {type: boolean}}}}
+  /wiki/setup/mine:
+    get:
+      operationId: wikiReadMySetup
+      description: Requires wiki.edit. Current response is an empty object.
+      responses:
+        '200': {description: Empty setup object., content: {application/json: {schema: {type: object, maxProperties: 0}}}}
+    patch:
+      operationId: wikiUpdateMySetup
+      description: Requires wiki.edit. Accepts JSON but currently ignores its shape and returns true.
+      requestBody:
+        required: true
+        content:
+          application/json: {schema: {description: Accepts any JSON value; the handler ignores its shape.}}
+      responses:
+        '200': {description: JSON true., content: {application/json: {schema: {type: boolean}}}}
+  /acl/wiki/{id}:
+    parameters:
+      - {name: id, in: path, required: true, schema: {type: string}}
+    get:
+      operationId: wikiGetAcl
+      description: Requires authenticated route access and page read ACL or admin. Returns owner/editability, read/write/optional execute rules, and caller-owned shares.
+      responses:
+        '200': {description: ACL resource., content: {application/json: {schema: {$ref: '#/components/schemas/WikiAcl'}}}}
+        '403': {description: Page read denied.}
+        '404': {description: Page not found.}
+    patch:
+      operationId: wikiUpdateAcl
+      description: Requires authenticated caller who owns the page or is admin. acl is a legacy ACL string; admin may additionally provide owner.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                acl: {type: string}
+                owner: {type: string, description: Honored only for admin callers.}
+      responses:
+        '200': {description: Updated ACL resource., content: {application/json: {schema: {$ref: '#/components/schemas/WikiAcl'}}}}
+        '400': {description: Invalid ACL or owner.}
+        '403': {description: Caller is not owner or admin.}
+        '404': {description: Page not found.}
+  /acl/wiki/default:
+    patch:
+      operationId: wikiUpdateDefaultAcl
+      description: Requires signed-in caller; replaces the caller's default ACL using the legacy ACL string.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, required: [acl], properties: {acl: {type: string}}}
+      responses:
+        '200': {description: Success object., content: {application/json: {schema: {$ref: '#/components/schemas/WikiSuccess'}}}}
+        '400': {description: Invalid ACL.}
+        '403': {description: Authentication required.}
+  /acl/wiki/{id}/share:
+    parameters:
+      - {name: id, in: path, required: true, schema: {type: string}}
+    get:
+      operationId: wikiListShares
+      description: Requires page write ACL or admin. Anonymous profile receives an empty list.
+      responses:
+        '200': {description: Share array., content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/WikiShare'}}}}}
+        '403': {description: Page write denied.}
+        '404': {description: Page not found.}
+    post:
+      operationId: wikiCreateShare
+      description: Requires signed-in caller and page write ACL or admin. Missing/empty name defaults to share; missing/invalid rights defaults to r.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, properties: {name: {type: string, maxLength: 255}, rights: {type: string}}}
+      responses:
+        '200': {description: Created share and URL/key., content: {application/json: {schema: {$ref: '#/components/schemas/WikiShare'}}}}
+        '403': {description: Authentication or page write denied.}
+        '404': {description: Page not found.}
+  /acl/wiki/{id}/share/{share_id}:
+    parameters:
+      - {name: id, in: path, required: true, schema: {type: string}}
+      - {name: share_id, in: path, required: true, schema: {type: string}}
+    patch:
+      operationId: wikiUpdateShare
+      description: Requires signed-in share owner and page write ACL or admin. name, rights string, and boolean read/write/execute toggles are supported.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: {type: string, maxLength: 255}
+                rights: {type: string}
+                read: {type: boolean}
+                write: {type: boolean}
+                execute: {type: boolean}
+      responses:
+        '200': {description: Updated share., content: {application/json: {schema: {$ref: '#/components/schemas/WikiShare'}}}}
+        '400': {description: Invalid share name or non-boolean right.}
+        '403': {description: Caller does not own share or lacks write access.}
+        '404': {description: Page or share not found.}
+    delete:
+      operationId: wikiDeleteShare
+      description: Requires signed-in share owner and page write ACL or admin.
+      responses:
+        '200': {description: Success object., content: {application/json: {schema: {$ref: '#/components/schemas/WikiSuccess'}}}}
+        '403': {description: Caller does not own share or lacks write access.}
+        '404': {description: Page or share not found.}
+  /wiki/generate-id/:
+    post:
+      summary: Generate an ID (trailing-slash alias)
+      description: Same request and response contract as POST /wiki/generate-id.
+      requestBody: {$ref: '#/paths/~1wiki~1generate-id/post/requestBody'}
+      responses:
+        '200': {$ref: '#/paths/~1wiki~1generate-id/post/responses/200'}
+        '400': {$ref: '#/paths/~1wiki~1generate-id/post/responses/400'}
+        '503': {$ref: '#/paths/~1wiki~1generate-id/post/responses/503'}
+  /wiki/image/{id}/:
+    parameters:
+      - {name: id, in: path, required: true, schema: {type: string}}
+      - {name: X-File-Share-Key, in: header, required: false, schema: {type: string}}
+    get:
+      summary: Read a Wiki image (trailing-slash alias)
+      description: Same request and response contract as GET /wiki/image/{id}.
+      responses:
+        '200': {$ref: '#/paths/~1wiki~1image~1{id}/get/responses/200'}
+        '403': {$ref: '#/paths/~1wiki~1image~1{id}/get/responses/403'}
+        '404': {$ref: '#/paths/~1wiki~1image~1{id}/get/responses/404'}
+        '415': {$ref: '#/paths/~1wiki~1image~1{id}/get/responses/415'}
+        '503': {$ref: '#/paths/~1wiki~1image~1{id}/get/responses/503'}
+  /wiki/:
+    get:
+      summary: List readable Wiki pages (trailing-slash alias)
+      description: Same request and response contract as GET /wiki.
+      responses:
+        '200': {$ref: '#/paths/~1wiki/get/responses/200'}
+  /wiki/exists/:
+    get:
+      summary: Check page existence (trailing-slash alias)
+      description: Same request and response contract as GET /wiki/exists.
+      parameters:
+        - {name: id, in: query, required: true, schema: {type: string}}
+      responses:
+        '200': {$ref: '#/paths/~1wiki~1exists/get/responses/200'}
+  /wiki/titles/:
+    get:
+      summary: Resolve page titles (trailing-slash alias)
+      description: Same request and response contract as GET /wiki/titles.
+      parameters:
+        - {name: ids, in: query, required: true, schema: {type: string}}
+      responses:
+        '200': {$ref: '#/paths/~1wiki~1titles/get/responses/200'}
+        '400': {$ref: '#/paths/~1wiki~1titles/get/responses/400'}
+  /wiki/search/:
+    get:
+      summary: Search Wiki pages (trailing-slash alias)
+      description: Same request and response contract as GET /wiki/search.
+      parameters:
+        - {name: filter, in: query, required: false, schema: {type: string}}
+      responses:
+        '200': {$ref: '#/paths/~1wiki~1search/get/responses/200'}
+        '400': {$ref: '#/paths/~1wiki~1search/get/responses/400'}
+        '503': {$ref: '#/paths/~1wiki~1search/get/responses/503'}
+  /wiki/{id}/:
+    parameters:
+      - {name: id, in: path, required: true, schema: {type: string}}
+    get:
+      summary: Get a Wiki page (trailing-slash alias)
+      description: Same request and response contract as GET /wiki/{id}.
+      parameters:
+        - {name: revision, in: query, required: false, schema: {type: integer, format: int64}}
+        - {name: X-File-Share-Key, in: header, required: false, schema: {type: string}}
+      responses:
+        '200': {$ref: '#/paths/~1wiki~1{id}/get/responses/200'}
+        '403': {$ref: '#/paths/~1wiki~1{id}/get/responses/403'}
+        '503': {$ref: '#/paths/~1wiki~1{id}/get/responses/503'}
+    patch:
+      summary: Save a Wiki page (trailing-slash alias)
+      description: Same request and response contract as PATCH /wiki/{id}.
+      parameters:
+        - {name: X-File-Share-Key, in: header, required: false, schema: {type: string}}
+      requestBody: {$ref: '#/paths/~1wiki~1{id}/patch/requestBody'}
+      responses:
+        '200': {$ref: '#/paths/~1wiki~1{id}/patch/responses/200'}
+        '400': {$ref: '#/paths/~1wiki~1{id}/patch/responses/400'}
+        '403': {$ref: '#/paths/~1wiki~1{id}/patch/responses/403'}
+        '409': {$ref: '#/paths/~1wiki~1{id}/patch/responses/409'}
+        '413': {$ref: '#/paths/~1wiki~1{id}/patch/responses/413'}
+        '503': {$ref: '#/paths/~1wiki~1{id}/patch/responses/503'}
+    delete:
+      summary: Delete a Wiki page (trailing-slash alias)
+      description: Same request and response contract as DELETE /wiki/{id}.
+      responses:
+        '200': {$ref: '#/paths/~1wiki~1{id}/delete/responses/200'}
+        '403': {$ref: '#/paths/~1wiki~1{id}/delete/responses/403'}
+  /wiki/{id}/tags/{tag}/:
+    parameters:
+      - {name: id, in: path, required: true, schema: {type: string}}
+      - {name: tag, in: path, required: true, schema: {type: string}}
+    post:
+      summary: Add a Wiki tag (trailing-slash alias)
+      description: Same request and response contract as POST /wiki/{id}/tags/{tag}.
+      responses:
+        '200': {$ref: '#/paths/~1wiki~1{id}~1tags~1{tag}/post/responses/200'}
+        '400': {$ref: '#/paths/~1wiki~1{id}~1tags~1{tag}/post/responses/400'}
+        '403': {$ref: '#/paths/~1wiki~1{id}~1tags~1{tag}/post/responses/403'}
+        '404': {$ref: '#/paths/~1wiki~1{id}~1tags~1{tag}/post/responses/404'}
+    delete:
+      summary: Remove a Wiki tag (trailing-slash alias)
+      description: Same request and response contract as DELETE /wiki/{id}/tags/{tag}.
+      responses:
+        '200': {$ref: '#/paths/~1wiki~1{id}~1tags~1{tag}/delete/responses/200'}
+        '400': {$ref: '#/paths/~1wiki~1{id}~1tags~1{tag}/delete/responses/400'}
+        '403': {$ref: '#/paths/~1wiki~1{id}~1tags~1{tag}/delete/responses/403'}
+        '404': {$ref: '#/paths/~1wiki~1{id}~1tags~1{tag}/delete/responses/404'}
+  /wiki/{id}/revisions/:
+    parameters:
+      - {name: id, in: path, required: true, schema: {type: string}}
+    delete:
+      summary: Clear Wiki revisions (trailing-slash alias)
+      description: Same request and response contract as DELETE /wiki/{id}/revisions.
+      responses:
+        '200': {$ref: '#/paths/~1wiki~1{id}~1revisions/delete/responses/200'}
+        '403': {$ref: '#/paths/~1wiki~1{id}~1revisions/delete/responses/403'}
+        '404': {$ref: '#/paths/~1wiki~1{id}~1revisions/delete/responses/404'}
+  /wiki/setup/:
+    get:
+      summary: Read Wiki setup (trailing-slash alias)
+      description: Same request and response contract as GET /wiki/setup.
+      responses:
+        '200': {$ref: '#/paths/~1wiki~1setup/get/responses/200'}
+    patch:
+      summary: Update Wiki setup (trailing-slash alias)
+      description: Same request and response contract as PATCH /wiki/setup.
+      requestBody: {$ref: '#/paths/~1wiki~1setup/patch/requestBody'}
+      responses:
+        '200': {$ref: '#/paths/~1wiki~1setup/patch/responses/200'}
+  /wiki/setup/mine/:
+    get:
+      summary: Read personal Wiki setup (trailing-slash alias)
+      description: Same request and response contract as GET /wiki/setup/mine.
+      responses:
+        '200': {$ref: '#/paths/~1wiki~1setup~1mine/get/responses/200'}
+    patch:
+      summary: Update personal Wiki setup (trailing-slash alias)
+      description: Same request and response contract as PATCH /wiki/setup/mine.
+      requestBody: {$ref: '#/paths/~1wiki~1setup~1mine/patch/requestBody'}
+      responses:
+        '200': {$ref: '#/paths/~1wiki~1setup~1mine/patch/responses/200'}
+components:
+  schemas:
+    WikiSuccess:
+      type: object
+      required: [success]
+      properties:
+        success: {type: boolean, enum: [true]}
+    WikiTitle:
+      type: object
+      required: [id, title]
+      properties:
+        id: {type: string}
+        title: {type: string}
+    WikiPageSummary:
+      type: object
+      required: [id, title, private, mine]
+      properties:
+        id: {type: string}
+        title: {type: string}
+        private: {type: boolean}
+        mine: {type: boolean}
+    WikiSearchResult:
+      type: object
+      required: [id, title, private, tags, mine, modified, owner, author]
+      properties:
+        id: {type: string}
+        title: {type: string}
+        private: {type: boolean}
+        tags: {type: array, items: {type: string}}
+        mine: {type: boolean}
+        modified: {type: string}
+        owner: {type: object, nullable: true, properties: {id: {type: string}}}
+        author: {type: object, nullable: true, properties: {id: {type: string}}}
+    WikiPage:
+      type: object
+      required: [id, revisionId, title, body, html, exists, tags, rights, modified, revisions, author]
+      properties:
+        id: {type: string}
+        revisionId: {type: integer, format: int64, nullable: true}
+        title: {type: string}
+        body: {type: string}
+        html: {type: string}
+        exists: {type: boolean}
+        tags: {type: array, items: {type: string}}
+        rights: {type: string, description: Concatenated r and w rights.}
+        modified: {type: string, nullable: true}
+        revisions: {type: array, items: {$ref: '#/components/schemas/WikiRevisionSummary'}}
+        author: {type: object, nullable: true, properties: {id: {type: string}, name: {type: string}}}
+    WikiRevisionSummary:
+      type: object
+      required: [id, modified, author]
+      properties:
+        id: {type: integer, format: int64}
+        modified: {type: string}
+        author: {type: object, nullable: true, properties: {id: {type: string}, name: {type: string}}}
+    WikiWritePage:
+      type: object
+      properties:
+        title: {type: string, maxLength: 512}
+        body: {type: string, maxLength: 1000000}
+        tags: {oneOf: [{type: string}, {type: array, items: {type: string}}]}
+        access: {type: string, enum: [private, shared, public]}
+        acl: {type: string}
+    WikiSavedPage:
+      type: object
+      required: [id, title, body, html]
+      properties:
+        id: {type: string}
+        title: {type: string}
+        body: {type: string}
+        html: {type: string}
+    WikiAcl:
+      type: object
+      required: [owner, canEdit, read, write, supportInheritance, shares]
+      properties:
+        owner: {type: string, nullable: true}
+        canEdit: {type: boolean}
+        read: {$ref: '#/components/schemas/WikiAclRule'}
+        write: {$ref: '#/components/schemas/WikiAclRule'}
+        execute: {$ref: '#/components/schemas/WikiAclRule', nullable: true}
+        supportInheritance: {type: boolean, enum: [false]}
+        shares: {type: array, items: {$ref: '#/components/schemas/WikiShare'}}
+    WikiAclRule:
+      type: object
+      required: [access]
+      properties:
+        access: {type: string}
+        role: {type: string}
+        permission: {type: string}
+        users: {type: array, items: {type: string}}
+    WikiShare:
+      type: object
+      required: [id, name, owner, key, rights, url]
+      properties:
+        id: {type: string, description: Decimal database ID serialized as a string.}
+        name: {type: string}
+        owner: {type: string}
+        key: {type: string}
+        rights:
+          type: object
+          required: [read, write, execute]
+          properties:
+            read: {type: boolean}
+            write: {type: boolean}
+            execute: {type: boolean}
+        url: {type: string}
