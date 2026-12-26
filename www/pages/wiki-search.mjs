@@ -1,48 +1,100 @@
 const elementName = 'wiki-search-page'
 
-import {goto} from '../system/core.mjs'
-import api from '../system/api.mjs'
+import {state, pushStateQuery, stylesheets} from "../system/core.mjs"
+import api from "../system/api.mjs"
+import "../components/field-ref.mjs"
+import {on, off} from "../system/events.mjs"
+import "../components/data-table.mjs"
 
-const template = document.createElement('template')
+export let stateColors = {error: "red", timeout: "red", done: "green", ready: "blue", hold: "blue", running: "green"}
+
+const template = document.createElement('template');
 template.innerHTML = `
-  <style>:host{display:block;padding:16px} #results{padding-left:20px}</style>
-  <main><button id="back">Wiki index</button><h1>Wiki search</h1>
-    <label>Search <input id="filter" type="search"></label>
-    <button id="submit">Find</button><ul id="results"></ul>
-  </main>
-`
+  <style>
+    #container{
+        /*padding-top: 55px;*/
+        position: relative;
+    }
+    table{
+      width: 100%;
+    }
+
+
+    table thead th:nth-child(1){width: 250px}
+    table thead th:nth-child(2){width: 120px}
+  </style>
+
+  <div id="container">
+    <input id="search" type="text" placeholder="Enter query" value=""></input>
+    <span id="resultinfo"></span>
+    <data-table><table>
+        <thead>
+            <tr>
+              <th>Title</th>
+              <th>Tags</th>
+              <th>Private</th>
+            </tr>
+        </thead>
+        <tbody id="results">
+        </tbody>
+    </table></data-table>
+  </div>
+`;
 
 class Element extends HTMLElement {
-  constructor(){
-    super()
-    this.attachShadow({mode:'open'}).append(template.content.cloneNode(true))
-    this.shadowRoot.getElementById('back').addEventListener('click', () => goto('/wiki'))
-    this.shadowRoot.getElementById('submit').addEventListener('click', () => this.search())
-    this.shadowRoot.getElementById('filter').addEventListener('keydown', event => {
-      if (event.key === 'Enter') this.search()
+  constructor() {
+    super();
+
+    this.attachShadow({ mode: 'open' })
+        .adoptedStyleSheets = [stylesheets.global, stylesheets.searchresults];
+    this.shadowRoot.appendChild(template.content.cloneNode(true));
+
+    this.clearAndRefreshData = this.clearAndRefreshData.bind(this);
+    this.queryChanged = this.queryChanged.bind(this);
+        
+    this.shadowRoot.getElementById('search').addEventListener("change", () => {
+      this.queryChanged()
+      pushStateQuery(this.lastQuery ? {filter: this.lastQuery} : undefined)
     })
+
+    this.query = ""
+    
   }
 
-  async search(){
-    const filter = this.shadowRoot.getElementById('filter').value
-    const results = this.shadowRoot.getElementById('results')
-    results.replaceChildren()
-    try {
-      const pages = await api.get(`wiki/search?filter=${encodeURIComponent(filter)}`)
-      for (const page of pages) {
-        const item = document.createElement('li')
-        const link = document.createElement('a')
-        link.href = `/wiki/${encodeURIComponent(page.id)}`
-        link.textContent = page.title || page.id
-        link.addEventListener('click', event => { event.preventDefault(); goto(link.href) })
-        item.append(link)
-        results.append(item)
-      }
-    } catch {
-      results.textContent = 'Wiki search is unavailable.'
-    }
+  async clearAndRefreshData(){
+    let results = this.lastQuery ? await api.get(`wiki/search?filter=${this.lastQuery}`) : []
+    this.shadowRoot.getElementById("results").innerHTML = results.sort((a, b) => a.title?.toLowerCase() < b.title?.toLowerCase() ? -1 : 1)
+                                                                 .map(p => `
+      <tr class="result">
+        <td><field-ref ref="/wiki/${p.id}">${p.title}</field-ref></td>
+        <td>${p.tags.join(", ")}</td>
+        <td>${p.private ? "&#10004;" : ""}</td>
+      </tr>
+    `).join("")
+  }
+
+  queryChanged(q = this.shadowRoot.querySelector('input').value){
+    if(q == this.lastQuery) return;
+    this.lastQuery = q;
+    this.shadowRoot.querySelector('input').value = q;
+    this.clearAndRefreshData();
+  }
+
+  connectedCallback() {
+    this.shadowRoot.querySelector('input').focus();
+    this.queryChanged(state().query.filter||"");
+    
+    on("changed-page-query", elementName, (query) => this.queryChanged(query.filter || ""))
+    on("changed-project", elementName, this.clearAndRefreshData)
+    on("changed-page", elementName, this.clearAndRefreshData)
+  }
+
+  disconnectedCallback() {
+    off("changed-page-query", elementName)
+    off("changed-project", elementName)
+    off("changed-page", elementName)
   }
 }
 
-customElements.define(elementName, Element)
+window.customElements.define(elementName, Element);
 export {Element, elementName as name}

@@ -16,7 +16,6 @@ Run from this package directory:
 cargo fmt -- --check
 cargo test --offline --locked
 cargo clippy --offline --locked --all-targets -- -D warnings
-node --test tests/*.test.mjs
 ```
 
-PostgreSQL-backed legacy import tests are ignored by default. They require a disposable database and the configured `TEST_DATABASE_URL`; legacy-source rehearsals may also require the documented `KEEL_TEST_ENTITY_STORAGE_*` inputs. Keep production records and credentials out of fixtures and logs.
+Browser UI/API compatibility tests are being restored with roadmap step 39; the removed Node tests covered only the discarded replacement UI helpers. PostgreSQL-backed legacy import tests are ignored by default. They require a disposable database and the configured `TEST_DATABASE_URL`; legacy-source rehearsals may also require the documented `KEEL_TEST_ENTITY_STORAGE_*` inputs. Keep production records and credentials out of fixtures and logs.

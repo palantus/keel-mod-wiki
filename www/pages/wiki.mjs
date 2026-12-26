@@ -1,211 +1,369 @@
 const elementName = 'wiki-page'
 
-import {state, goto} from '../system/core.mjs'
-import {getUser, userPermissions} from '../system/user.mjs'
-import api from '../system/api.mjs'
-import {canonicalWikiPageId} from '../system/page-id.mjs'
+import {state, goto, apiURL, setPageTitle} from "../system/core.mjs"
+import {isSignedIn, user} from "../system/user.mjs"
+import {on, off, fire} from "../system/events.mjs"
+import api from "../system/api.mjs"
+import {userPermissions} from "../system/user.mjs"
+import "../components/action-bar.mjs"
+import "../components/action-bar-item.mjs"
+import "../components/field-edit.mjs"
+import "../components/field-list.mjs"
+import "../components/action-bar-menu.mjs"
+import "../components/acl.mjs"
+import "../components/data-table.mjs"
 
-const template = document.createElement('template')
+import "../libs/inline-attachment.js"
+import "../libs/codemirror-4.inline-attachment.js"
+
+import "../libs/easymde.min.js"
+import { confirmDialog, alertDialog, showDialog, promptDialog } from "../components/dialog.mjs"
+import { toggleInRightbar } from "../pages/rightbar/rightbar.mjs"
+
+const template = document.createElement('template');
 template.innerHTML = `
+
+  <link rel="stylesheet" href="/css/global.css">
+  <link rel="stylesheet" href="/libs/easymde.min.css">
+  <link rel="stylesheet" href="/libs/font-awesome.min.css">
   <style>
-    :host{display:block;padding:16px}
-    #pages,#revisions{padding-left:20px}
-    #body{line-height:1.55;overflow-wrap:anywhere;white-space:pre-wrap}
-    .actions{display:flex;gap:8px;align-items:center;margin-bottom:16px;flex-wrap:wrap}
-    #editor{display:grid;gap:10px;max-width:900px}
-    #editor[hidden],#new-page[hidden]{display:none}
-    #editor input,#editor textarea{box-sizing:border-box;width:100%}
-    #editor textarea{min-height:320px;resize:vertical}
-    #tags{color:var(--muted-foreground,#666)}
+    #container{
+      padding: 10px;
+    }
+    .hidden{display: none;}
+    #title-container{margin-top: 0px; margin-bottom: 5px;}
+    #hint{margin-bottom: 5px;}
+    .editor-toolbar{
+      background: rgba(255, 255, 255, 0.4);
+      opacity: 1;
+    }
+    
+    #rendered data-table > table{border-collapse: collapse;}
+    #rendered data-table > table tbody td{padding: 8px; vertical-align: top;}
+    #rendered data-table > table tbody tr{border-bottom: 1px solid var(--border-subtle);}
+    #rendered a{color: var(--link) !important; text-decoration: none;}
+    #rendered a:hover{color: var(--link-hover) !important;}
+    #rendered pre {border-left: 4px solid var(--accent-back); padding-left: 10px;}
+
+    #options-menu h4{
+      margin-bottom: 5px;
+    }
+    #options-menu h4:first-child{
+      margin-top: 5px;
+    }
+    field-list{margin-bottom: 5px;}
+    #revisions{margin-top: 8px; cursor: pointer;}
+    #revision-info{
+      font-size: 50%;
+      color: gray;
+      vertical-align: middle;
+    }
+    acl-component{margin-bottom: 5px; display: block;}
   </style>
-  <main>
-    <div class="actions">
-      <button id="index">Wiki index</button><button id="search">Search</button>
-      <button id="edit" hidden>Edit</button><button id="delete" hidden>Delete</button>
+
+  <action-bar id="action-bar" class="hidden">
+    <action-bar-item class="hidden" id="new-btn">New</action-bar-item>
+    <action-bar-item id="search-btn">Search</action-bar-item>
+    <action-bar-item class="hidden" id="edit-btn">Edit</action-bar-item>
+    <action-bar-item class="hidden" id="back-to-active-btn">Go back to active revision</action-bar-item>
+    
+    <action-bar-item id="options-menu" class="hidden">
+      <action-bar-menu label="Options">
+        <h4>This page:</h4>
+        <field-list labels-pct="30">
+          <field-edit label="Title" type="text" id="title-edit" field="title"></field-edit>
+          <field-edit label="Tags" type="text" id="tags" placeholder="tag1, tag2, ..."></field-edit>
+        </field-list>
+        <acl-component id="acl" rights="rw" type="wiki" disabled></acl-component>
+        <button class="hidden" id="delete-btn">Delete page</button>
+        <button id="copy-link-btn">Copy page link</button>
+        <div tabindex="0" id="revisions"></div>
+      </action-bar-menu>
+    </action-bar-item>
+  </action-bar>
+    
+  <div id="container">
+    <h2 id="title-container" class="hidden"><span id="title"></span><span id="revision-info"></span></h2>
+
+    <div id="editor-container" class="hidden">
+      <textarea id="editor"></textarea>
     </div>
-    <h1 id="title"></h1>
-    <p id="status" role="status"></p>
-    <form id="new-page" hidden>
-      <label>New page title <input id="new-title" required maxlength="255"></label>
-      <button type="submit">Create page</button>
-    </form>
-    <form id="editor" hidden>
-      <label>Title <input id="edit-title" maxlength="255"></label>
-      <label>Tags, separated by commas <input id="edit-tags"></label>
-      <label>Page content <textarea id="edit-body"></textarea></label>
-      <div class="actions"><button type="submit">Save</button><button id="cancel" type="button">Cancel</button></div>
-    </form>
-    <p id="tags"></p>
-    <ul id="pages"></ul>
-    <article id="body"></article>
-    <h2 id="revision-heading" hidden>Revisions</h2><ul id="revisions"></ul>
-  </main>
-`
+    <div id="rendered"></div>
+  </div>
+
+  <dialog-component title="New page" id="new-dialog">
+    <field-component label="Title"><input id="new-title"></input></field-component>
+    <field-component label="Id"><input id="new-id"></input></field-component>
+    <field-component label="Tags"><input id="new-tags" placeholder="tag1, tag2, ..."></input></field-component>
+  </dialog-component>
+`;
 
 class Element extends HTMLElement {
-  constructor(){
-    super()
-    this.attachShadow({mode:'open'}).append(template.content.cloneNode(true))
-    this.shadowRoot.getElementById('index').addEventListener('click', () => goto('/wiki'))
-    this.shadowRoot.getElementById('search').addEventListener('click', () => goto('/wiki-search'))
-    this.shadowRoot.getElementById('edit').addEventListener('click', () => this.beginEdit())
-    this.shadowRoot.getElementById('cancel').addEventListener('click', () => this.cancelEdit())
-    this.shadowRoot.getElementById('new-page').addEventListener('submit', event => {
-      event.preventDefault()
-      this.createPage()
+  constructor() {
+    super();
+
+    this.attachShadow({ mode: 'open' });
+    this.shadowRoot.appendChild(template.content.cloneNode(true));
+
+    this.refreshData = this.refreshData.bind(this)
+    this.newClicked = this.newClicked.bind(this)
+    this.editClicked = this.editClicked.bind(this)
+    this.cancelClicked = this.cancelClicked.bind(this)
+    this.saveClicked = this.saveClicked.bind(this)
+    this.renderedClick = this.renderedClick.bind(this)
+    this.deletePage = this.deletePage.bind(this)
+    this.showRevisions = this.showRevisions.bind(this)
+    this.helpClicked = this.helpClicked.bind(this)
+
+    this.shadowRoot.getElementById("edit-btn").addEventListener("click", this.editClicked)
+    this.shadowRoot.getElementById("new-btn").addEventListener("click", this.newClicked)
+    //this.shadowRoot.getElementById("cancel-btn").addEventListener("click", this.cancelClicked)
+    //this.shadowRoot.getElementById("save-btn").addEventListener("click", this.saveClicked)
+    this.shadowRoot.getElementById("rendered").addEventListener("click", this.renderedClick)
+    this.shadowRoot.getElementById("search-btn").addEventListener("click", () => goto("/wiki-search"))
+    this.shadowRoot.getElementById("delete-btn").addEventListener("click", this.deletePage)
+    this.shadowRoot.getElementById("revisions").addEventListener("click", this.showRevisions)
+    this.shadowRoot.getElementById("title-edit").addEventListener("value-changed", this.refreshData)
+    this.shadowRoot.getElementById("back-to-active-btn").addEventListener("click", () => goto(`/wiki/${this.pageId}`))
+    this.shadowRoot.getElementById("new-title").addEventListener("input", e => {
+      let value = (e.originalTarget||e.target)?.value
+      if(!value) return this.shadowRoot.getElementById("new-id").value = '';
+      clearTimeout(this.slugGenTimer)
+      this.slugGenTimer = setTimeout(() => {
+        api.post("wiki/generate-id", {id: value, ensureNew: true}).then(id => this.shadowRoot.getElementById("new-id").value = id)
+      }, 400)
     })
-    this.shadowRoot.getElementById('editor').addEventListener('submit', event => {
-      event.preventDefault()
-      this.savePage()
+    this.shadowRoot.getElementById("copy-link-btn").addEventListener("click", () => {
+      navigator.clipboard.writeText(`[[${this.pageId}]]`)
     })
-    this.shadowRoot.getElementById('delete').addEventListener('click', () => this.deletePage())
   }
 
-  async connectedCallback(){ await this.refresh() }
+  async refreshData(){
+    this.pageId = this.hasAttribute("page-id") ? this.getAttribute("page-id") : getPageIdFromPath()
+    this.shadowRoot.getElementById("title-container").classList.toggle("hidden", !this.hasAttribute("page-id"))
 
-  async refresh(){
-    const path = state().path || location.pathname
-    const match = /^\/wiki\/([a-zA-Z0-9-]+)$/.exec(path)
-    const title = this.shadowRoot.getElementById('title')
-    const status = this.shadowRoot.getElementById('status')
-    const pages = this.shadowRoot.getElementById('pages')
-    const body = this.shadowRoot.getElementById('body')
-    const newPage = this.shadowRoot.getElementById('new-page')
-    const editor = this.shadowRoot.getElementById('editor')
-    const revisions = this.shadowRoot.getElementById('revisions')
-    const revisionHeading = this.shadowRoot.getElementById('revision-heading')
-    const [permissions, currentUser] = await Promise.all([
-      userPermissions().catch(() => []),
-      getUser().catch(() => null)
-    ])
-    this.canEdit = permissions.includes('wiki.edit') || permissions.includes('admin')
-    this.canCreate = this.canEdit && (permissions.includes('wiki.create') || permissions.includes('admin'))
-    pages.replaceChildren()
-    body.replaceChildren()
-    body.hidden = false
-    revisions.replaceChildren()
-    newPage.hidden = true
-    editor.hidden = true
-    this.shadowRoot.getElementById('edit').hidden = true
-    this.shadowRoot.getElementById('delete').hidden = true
-    this.shadowRoot.getElementById('tags').textContent = ''
-    revisionHeading.hidden = true
-    try {
-      if (!match) {
-        title.textContent = 'Wiki'
-        const records = await api.get('wiki')
-        if (currentUser?.id && currentUser.id !== 'guest') {
-          const item = document.createElement('li')
-          const link = document.createElement('a')
-          link.href = `/wiki/index-private-${encodeURIComponent(currentUser.id)}`
-          link.textContent = 'My private wiki'
-          link.addEventListener('click', event => { event.preventDefault(); goto(link.href) })
-          item.append(link)
-          pages.append(item)
-        }
-        for (const record of records) {
-          const item = document.createElement('li')
-          const link = document.createElement('a')
-          link.href = `/wiki/${encodeURIComponent(record.id)}`
-          link.textContent = record.title || record.id
-          link.addEventListener('click', event => { event.preventDefault(); goto(link.href) })
-          item.append(link)
-          pages.append(item)
-        }
-        status.textContent = records.length ? '' : 'No readable Wiki pages.'
-        newPage.hidden = !this.canCreate
-        return
+    if(!this.hasAttribute("page-id")) setPageTitle('')
+    try{
+      this.page = await api.get(`wiki/${this.pageId}?revision=${state().query.revision||""}`)
+    } catch(err){
+      alertDialog("You do not have access to this page")
+    }
+    if(!this.page) {
+      this.shadowRoot.getElementById("tags").setAttribute("patch", ``)
+      this.shadowRoot.getElementById("tags").setAttribute("value", "")
+      return;
+    }
+
+    this.shadowRoot.getElementById("title").innerText = this.page.title
+    this.shadowRoot.getElementById("title").setAttribute("title", `Last edit by ${this.page.author?.name||"N/A"} at ${this.page.modified?.replace("T", " ").substring(0, 19)}`)
+    const rendered = this.shadowRoot.getElementById("rendered")
+    rendered.innerHTML = this.page.html||""
+    rendered.querySelectorAll("table").forEach(table => {
+      if(table.parentElement?.matches("data-table")) return
+      const wrapper = document.createElement("data-table")
+      table.before(wrapper)
+      wrapper.appendChild(table)
+    })
+    this.shadowRoot.getElementById("title-edit").setAttribute("value", this.page.title)
+    this.shadowRoot.getElementById("tags").setAttribute("value", this.page.tags.join(", "))
+    let revisionInfo = this.page.revisionId ? ` (revision ${this.page.modified?.replace("T", " ").substring(0, 19)||"N/A"})` : ''
+    this.shadowRoot.getElementById("revision-info").innerText = revisionInfo
+    if(!this.hasAttribute("page-id")) setPageTitle(`${this.page.title}${revisionInfo}`)
+    this.shadowRoot.getElementById("back-to-active-btn").classList.toggle("hidden", !this.page.revisionId)
+    
+    let permissions = await userPermissions()
+    let edit = permissions.includes("wiki.edit") && this.page.rights.includes("w")
+    let read = permissions.includes("wiki.read")
+
+    if(this.page.revisionId){
+    } else {
+      this.shadowRoot.querySelectorAll("field-edit:not([disabled]):not(.my)").forEach(e => e.setAttribute("patch", `wiki/${this.pageId}`));
+      this.shadowRoot.getElementById("revisions").innerText = `${this.page.revisions.length} previous revision(s)`
+
+      let allowEditACL = this.page.exists && this.page.rights.includes("w")
+      this.shadowRoot.getElementById("acl").setAttribute("entity-id", allowEditACL ? this.pageId : "")
+      setTimeout(() => this.shadowRoot.getElementById("acl").toggleAttribute("disabled", !allowEditACL), 500)
+    }
+      
+    this.shadowRoot.getElementById("new-btn").classList.toggle("hidden", !permissions.includes("wiki.create"))
+    this.shadowRoot.getElementById("edit-btn").classList.toggle("hidden", !edit || this.page.revisionId)
+    this.shadowRoot.getElementById("delete-btn").classList.toggle("hidden", !edit || this.page.revisionId)
+    this.shadowRoot.getElementById("options-menu").classList.toggle("hidden", !edit || this.page.revisionId)
+    this.shadowRoot.getElementById("action-bar").classList.toggle("hidden", !read)
+  }
+
+  editClicked(){
+    if(this.isEditMode){
+      if(this.simplemde.value() != this.page.body){
+        confirmDialog("You have unsaved changes. Are you sure that you want to discard them?").then(answer => {
+          if(answer) this.setViewMode()
+        })
+      } else {
+        this.setViewMode();
       }
-      const revision = state().query?.revision
-      const query = revision ? `?revision=${encodeURIComponent(revision)}` : ''
-      const pageId = canonicalWikiPageId(match[1], currentUser?.id)
-      const page = await api.get(`wiki/${encodeURIComponent(pageId)}${query}`)
-      this.currentPage = page
-      this.currentId = pageId
-      title.textContent = page.title || page.id
-      status.textContent = page.exists ? '' : 'This Wiki page does not exist yet.'
-      this.shadowRoot.getElementById('edit').hidden = !this.canModifyPage(page) || !!page.revisionId
-      this.shadowRoot.getElementById('delete').hidden = !(
-        this.canEdit && page.exists && page.rights?.includes('w') && !page.revisionId
-      )
-      this.shadowRoot.getElementById('tags').textContent = (page.tags || []).join(', ')
-      // The API constructs html only through its escaping renderer.
-      body.innerHTML = page.html || ''
-      for (const revisionEntry of page.revisions || []) {
-        const item = document.createElement('li')
-        const link = document.createElement('a')
-        link.href = `/wiki/${encodeURIComponent(page.id)}?revision=${encodeURIComponent(revisionEntry.id)}`
-        link.textContent = `${revisionEntry.modified || 'Earlier version'}${revisionEntry.author?.name ? ` — ${revisionEntry.author.name}` : ''}`
-        link.addEventListener('click', event => { event.preventDefault(); goto(link.href) })
-        item.append(link)
-        revisions.append(item)
-      }
-      revisionHeading.hidden = revisions.childElementCount === 0
-      if (state().query?.edit === 'true') this.beginEdit()
-    } catch {
-      status.textContent = 'Wiki data is unavailable or access was denied.'
+    } else {
+      this.setEditMode();
     }
   }
 
-  beginEdit(){
-    const page = this.currentPage
-    if (!this.canModifyPage(page) || page.revisionId) return
-    this.shadowRoot.getElementById('editor').hidden = false
-    this.shadowRoot.getElementById('body').hidden = true
-    this.shadowRoot.getElementById('edit').hidden = true
-    this.shadowRoot.getElementById('edit-title').value = page.title || ''
-    this.shadowRoot.getElementById('edit-tags').value = (page.tags || []).join(', ')
-    this.shadowRoot.getElementById('edit-body').value = page.body || ''
+  cancelClicked(){
+    this.setViewMode()
   }
 
-  cancelEdit(){
-    this.shadowRoot.getElementById('editor').hidden = true
-    this.shadowRoot.getElementById('body').hidden = false
-    this.shadowRoot.getElementById('edit').hidden = !(
-      this.canModifyPage(this.currentPage) && !this.currentPage?.revisionId
-    )
+  async saveClicked(){
+    await api.patch(`wiki/${this.pageId}`, {body: this.simplemde.value()})
+    this.refreshData();
+    fire("current-wiki-page-updated")
   }
 
-  canModifyPage(page){
-    return !!page && page.rights?.includes('w') &&
-      (page.exists ? this.canEdit : this.canCreate)
-  }
+  async setEditMode(){
+    this.shadowRoot.getElementById("editor-container").classList.remove("hidden")
+    //this.shadowRoot.getElementById("edit-btn").classList.add("hidden")
+    //this.shadowRoot.getElementById("save-btn").classList.remove("hidden")
+    //this.shadowRoot.getElementById("cancel-btn").classList.remove("hidden")
 
-  async createPage(){
-    const title = this.shadowRoot.getElementById('new-title').value.trim()
-    if (!title || !this.canCreate) return
-    try {
-      const id = await api.post('wiki/generate-id', {id: title, ensureNew: true})
-      goto(`/wiki/${encodeURIComponent(id)}?edit=true`)
-    } catch (error) {
-      this.shadowRoot.getElementById('status').textContent = String(error)
+    if(!this.simplemde){
+      this.simplemde = new EasyMDE({
+        element: this.shadowRoot.getElementById("editor"),
+        spellChecker: false,
+        //showIcons: ["code", "table"]
+        toolbar: [
+          {
+              name: "save",
+              action: () => this.saveClicked(),
+              className: "fa fa-save",
+              title: "Save",
+          },
+          {
+            name: "close",
+            action: () => this.editClicked(),
+            className: "fa fa-close",
+            title: "Close",
+          },
+          "|", "bold", "italic", "heading", "|", "code", "quote", "unordered-list", "ordered-list", "|", "link", "image", "table", "|", "preview", "side-by-side", "fullscreen", "|",
+          {
+            name: "help",
+            action: () => this.helpClicked(),
+            className: "fa fa-question",
+            title: "Help",
+          },
+        ]
+      });
+      inlineAttachment.editors.codemirror4.attach(this.simplemde.codemirror, {
+        uploadUrl: `${apiURL()}/wiki/${this.pageId}/attach-image`,
+        extraHeaders: api.getHeaders(),
+        jsonFieldName: "hash",
+        urlText: "![image](/img/{filename})"
+      })
     }
+    this.simplemde.value(this.page.body)
+
+    this.isEditMode = true;
   }
 
-  async savePage(){
-    if (!this.canModifyPage(this.currentPage) || this.currentPage.revisionId) return
-    const title = this.shadowRoot.getElementById('edit-title').value.trim()
-    const tags = this.shadowRoot.getElementById('edit-tags').value
-      .split(',').map(tag => tag.trim()).filter(Boolean)
-    const body = this.shadowRoot.getElementById('edit-body').value
-    try {
-      await api.patch(`wiki/${encodeURIComponent(this.currentId)}`, {title, tags, body})
-      goto(`/wiki/${encodeURIComponent(this.currentId)}`)
-    } catch (error) {
-      this.shadowRoot.getElementById('status').textContent = String(error)
+  setViewMode(){
+    this.shadowRoot.getElementById("editor-container").classList.add("hidden")
+    //this.shadowRoot.getElementById("edit-btn").classList.remove("hidden")
+    //this.shadowRoot.getElementById("save-btn").classList.add("hidden")
+    //this.shadowRoot.getElementById("cancel-btn").classList.add("hidden")
+
+    this.isEditMode = false;
+  }
+
+  renderedClick(e){
+    if(e.target.tagName == "A"){
+      let href = e.target.getAttribute("href")
+      if(href.startsWith("/")){
+        e.preventDefault();
+        goto(href)
+      }
     }
   }
 
   async deletePage(){
-    if (!this.currentPage?.exists || !this.canEdit || !this.currentPage.rights?.includes('w')) return
-    try {
-      await api.del(`wiki/${encodeURIComponent(this.currentId)}`)
-      goto('/wiki')
-    } catch (error) {
-      this.shadowRoot.getElementById('status').textContent = String(error)
+    if(!await confirmDialog(`Are you sure that you want to delete wiki page ${this.pageId}`)) return;
+    await api.del(`wiki/${this.pageId}`)
+    window.history.back();
+  }
+
+  showRevisions(){
+    toggleInRightbar("wiki-revisions")
+  }
+
+  newClicked(){
+    let dialog = this.shadowRoot.querySelector("#new-dialog")
+
+    showDialog(dialog, {
+      show: () => this.shadowRoot.querySelector("#new-title").focus(),
+      ok: async (val) => {
+        let exists = await api.get(`wiki/exists?id=${val.id}`)
+        if(exists) return alertDialog(`The page ${val.id} already exists`)
+        await api.patch(`wiki/${val.id}`, val)
+        goto(`/wiki/${val.id}`)
+      },
+      validate: (val) => 
+          !val.title ? "Please fill out title"
+        : !val.id ? "Please fill out id"
+        : true,
+      values: () => {return {
+        title: this.shadowRoot.getElementById("new-title").value,
+        id: this.shadowRoot.getElementById("new-id").value,
+        tags: [...new Set(this.shadowRoot.getElementById("new-tags").value.split(",").map(t => t.trim()).filter(t => t))]
+      }},
+      close: () => {
+        this.shadowRoot.querySelectorAll("field-component input").forEach(e => e.value = '')
+      }
+    })
+  }
+
+  helpClicked(){
+    alertDialog(`
+      <p>TBD.</p>
+      <p>Hint: Use [[page]] to link to another wiki page. Use [[/user/myuser]] to link to a user (or any other page).</p>
+    `, {title: "Help"})
+  }
+
+  connectedCallback() {
+    if(this.isEmbedded()) this.refreshData();
+    on("logged-in", elementName, this.refreshData)
+    on("logged-out", elementName, this.refreshData)
+    on("changed-page", elementName, this.refreshData)
+    on("changed-page-query", elementName, this.refreshData)
+
+    if(!this.isEmbedded()) {
+      // Ask users if they really want to close the window/tab
+      window.onbeforeunload = () => this.isEditMode && this.simplemde.value() != this.page.body ? "You have unsaved changes" : null
     }
+  }
+
+  disconnectedCallback() {
+    off("changed-page", elementName)
+    off("logged-in", elementName)
+    off("logged-out", elementName)
+    off("changed-page-query", elementName)
+
+    if(!this.isEmbedded()) {
+      window.onbeforeunload = null;
+    }
+  }
+
+  isEmbedded(){
+    return this.hasAttribute("page-id");
   }
 }
 
-customElements.define(elementName, Element)
+window.customElements.define(elementName, Element);
 export {Element, elementName as name}
+
+export let getPageIdFromPath = () => {
+  let pageId = /\/wiki\/([a-zA-Z]?[a-zA-Z0-9\-]+)/.exec(state().path)?.[1]
+  if(pageId == "index-private" && isSignedIn()){
+    pageId = `index-private-${user.id}`
+  }
+
+  if(!pageId){
+    pageId = isSignedIn() ? "index" : "index-public"
+  }
+
+  return pageId
+}
