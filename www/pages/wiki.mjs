@@ -26,6 +26,7 @@ template.innerHTML = `
   <link rel="stylesheet" href="/css/global.css">
   <link rel="stylesheet" href="/libs/easymde.min.css">
   <link rel="stylesheet" href="/libs/font-awesome.min.css">
+  <link rel="stylesheet" href="/css/easymde-dark.css">
   <style>
     #container{
       padding: 10px;
@@ -33,11 +34,7 @@ template.innerHTML = `
     .hidden{display: none;}
     #title-container{margin-top: 0px; margin-bottom: 5px;}
     #hint{margin-bottom: 5px;}
-    .editor-toolbar{
-      background: rgba(255, 255, 255, 0.4);
-      opacity: 1;
-    }
-    
+
     #rendered data-table > table{border-collapse: collapse;}
     #rendered data-table > table tbody td{padding: 8px; vertical-align: top;}
     #rendered data-table > table tbody tr{border-bottom: 1px solid var(--border-subtle);}
