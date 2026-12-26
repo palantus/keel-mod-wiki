@@ -144,7 +144,8 @@ class Element extends HTMLElement {
 
     if(!this.hasAttribute("page-id")) setPageTitle('')
     try{
-      this.page = await api.get(`wiki/${this.pageId}?revision=${state().query.revision||""}`)
+      const revision = state().query.revision
+      this.page = await api.get(`wiki/${this.pageId}${revision ? `?revision=${revision}` : ""}`)
     } catch(err){
       alertDialog("You do not have access to this page")
     }

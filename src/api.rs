@@ -330,7 +330,18 @@ struct SearchQuery {
 
 #[derive(Deserialize)]
 struct PageQuery {
+    #[serde(default, deserialize_with = "deserialize_revision")]
     revision: Option<i64>,
+}
+
+fn deserialize_revision<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer)?
+        .filter(|value| !value.is_empty())
+        .map(|value| value.parse::<i64>().map_err(serde::de::Error::custom))
+        .transpose()
 }
 
 async fn search_pages(
