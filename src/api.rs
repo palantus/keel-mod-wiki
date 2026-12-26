@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use axum::{
     Extension, Json, Router,
@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use sqlx::Row;
 
 mod acl;
+mod markdown;
 mod setup;
 mod write;
 
@@ -560,7 +561,7 @@ async fn get_page(
         "revisionId": revision_id,
         "title": effective_title(&id, &title),
         "body": body,
-        "html": render_body(&body),
+        "html": render_page_body(&state, &user, &body).await?,
         "exists": true,
         "tags": tags,
         "rights": rights,
@@ -723,25 +724,31 @@ fn matches_search_filter(filter: &str, title: &str, body: &str, tags: &[String])
         })
 }
 
-fn render_body(body: &str) -> String {
-    body.split('\n')
-        .map(|line| escape_html(line.trim_end_matches('\r')))
-        .collect::<Vec<_>>()
-        .join("<br>\n")
-}
-
-fn escape_html(value: &str) -> String {
-    value
-        .chars()
-        .map(|character| match character {
-            '&' => "&amp;".to_owned(),
-            '<' => "&lt;".to_owned(),
-            '>' => "&gt;".to_owned(),
-            '"' => "&quot;".to_owned(),
-            '\'' => "&#39;".to_owned(),
-            _ => character.to_string(),
-        })
-        .collect()
+pub(super) async fn render_page_body(
+    state: &AppState,
+    user: &AuthenticatedUser,
+    body: &str,
+) -> Result<String, Response> {
+    let page_ids = markdown::wiki_page_link_ids(body);
+    let mut titles = HashMap::new();
+    if !page_ids.is_empty() {
+        let rows = sqlx::query("SELECT id, title FROM wiki_pages WHERE id = ANY($1)")
+            .bind(&page_ids)
+            .fetch_all(&state.pool)
+            .await
+            .map_err(|_| unavailable())?;
+        for row in rows {
+            let id: String = row.try_get("id").map_err(|_| unavailable())?;
+            let title: String = row.try_get("title").map_err(|_| unavailable())?;
+            if acl::can_access_page(&state.pool, &id, user, "r", None)
+                .await
+                .map_err(|_| unavailable())?
+            {
+                titles.insert(id.clone(), effective_title(&id, &title));
+            }
+        }
+    }
+    Ok(markdown::render_body(body, &titles))
 }
 
 fn api_error(status: StatusCode, error: &'static str) -> Response {
@@ -750,4 +757,104 @@ fn api_error(status: StatusCode, error: &'static str) -> Response {
 
 fn unavailable() -> Response {
     api_error(StatusCode::SERVICE_UNAVAILABLE, "Wiki service unavailable")
+}
+
+#[cfg(test)]
+mod markdown_rendering_tests {
+    use std::collections::HashMap;
+
+    use super::markdown::render_body;
+
+    fn render(body: &str) -> String {
+        render_body(body, &HashMap::new())
+    }
+
+    #[test]
+    fn renders_markdown_headings_and_inline_emphasis() {
+        let html = render("## Hej\n\n**bold** and *italic*");
+
+        assert!(html.contains("<h2>Hej</h2>"));
+        assert!(html.contains("<strong>bold</strong>"));
+        assert!(html.contains("<em>italic</em>"));
+    }
+
+    #[test]
+    fn escapes_raw_html_while_rendering_markdown() {
+        let html = render("## Safe\n\n<script>alert(1)</script>");
+
+        assert!(html.contains("<h2>Safe</h2>"));
+        assert!(!html.contains("<script>"));
+        assert!(html.contains("&lt;script&gt;"));
+    }
+
+    #[test]
+    fn renders_markdown_tables() {
+        let html = render("| A | B |\n| --- | --- |\n| 1 | 2 |");
+
+        assert!(html.contains("<table>"));
+        assert!(html.contains("<th>A</th>"));
+        assert!(html.contains("<td>1</td>"));
+    }
+
+    #[test]
+    fn preserves_legacy_line_breaks_and_wiki_links() {
+        let html = render("First line\nSecond line\n\n[[my-page]] and [[/user/ahk]]");
+
+        assert!(html.contains("First line<br />\nSecond line"));
+        assert!(html.contains("href=\"/wiki/my-page\">My page</a>"));
+        assert!(html.contains("href=\"/user/ahk\">ahk</a>"));
+    }
+
+    #[test]
+    fn rewrites_legacy_inline_image_paths_to_the_wiki_reader() {
+        let file_ref = "0123456789abcdef0123456789abcdef";
+        let html = render(&format!("![diagram](/img/{file_ref}?shareKey=legacy)"));
+
+        assert!(html.contains(&format!("src=\"/wiki/image/{file_ref}\"")));
+    }
+
+    #[test]
+    fn prevents_unsafe_markdown_link_schemes() {
+        let html = render("[run](javascript:alert(1))");
+
+        assert!(!html.contains("javascript:"));
+        assert!(html.contains("href=\"#\">run</a>"));
+    }
+
+    #[test]
+    fn uses_actual_title_for_existing_wiki_pages() {
+        let titles =
+            HashMap::from([("project-overview".to_owned(), "Project Overview".to_owned())]);
+        let html = render_body("[[project-overview]]", &titles);
+
+        assert!(html.contains("href=\"/wiki/project-overview\">Project Overview</a>"));
+    }
+
+    #[test]
+    fn automatically_links_bare_urls_but_not_code() {
+        let html = render("Visit www.example.com and https://example.org\n`www.hidden.com`");
+
+        assert!(html.contains("href=\"http://www.example.com\">www.example.com</a>"));
+        assert!(html.contains("href=\"https://example.org\">https://example.org</a>"));
+        assert!(!html.contains("href=\"www.hidden.com\""));
+    }
+
+    #[test]
+    fn automatically_links_plain_email_addresses() {
+        let html = render("Contact alice@example.com today");
+
+        assert!(
+            html.contains("href=\"mailto:alice@example.com\">alice@example.com</a>"),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn does_not_autolink_unsupported_url_schemes() {
+        let html = render("ftp://example.org dict://example.org");
+
+        assert!(!html.contains("<a "));
+        assert!(html.contains("ftp://example.org"));
+        assert!(html.contains("dict://example.org"));
+    }
 }

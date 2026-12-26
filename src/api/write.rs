@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::Row;
 
-use super::{api_error, id_to_title, normalize_page_id, render_body, unavailable};
+use super::{api_error, id_to_title, normalize_page_id, unavailable};
 
 #[cfg(test)]
 mod image_reference_tests {
@@ -39,6 +39,16 @@ mod image_reference_tests {
                 FileRef::parse("abcdef0123456789abcdef0123456789").unwrap(),
             ]
         );
+    }
+
+    #[test]
+    fn extracts_file_refs_from_legacy_inline_attachment_paths() {
+        let file_ref = "0123456789abcdef0123456789abcdef";
+
+        let refs = image_file_refs(&format!("![diagram](/img/{file_ref})"))
+            .expect("valid legacy inline attachment reference");
+
+        assert_eq!(refs, vec![FileRef::parse(file_ref).unwrap()]);
     }
 
     #[test]
@@ -564,11 +574,12 @@ async fn save_page(
     } else {
         title
     };
+    let html = super::render_page_body(&state, &user, &body).await?;
     Ok(Json(json!({
         "id": id,
         "title": title,
         "body": body,
-        "html": render_body(&body)
+        "html": html
     })))
 }
 
@@ -604,40 +615,41 @@ async fn copy_page_acl_to_revision(
 }
 
 fn image_file_refs(body: &str) -> Result<Vec<FileRef>, ImageReferenceError> {
-    const IMAGE_PATH_PREFIX: &str = "/wiki/image/";
     let mut refs = Vec::new();
-    let mut search_from = 0;
-    while let Some(found) = body[search_from..].find(IMAGE_PATH_PREFIX) {
-        let start = search_from + found + IMAGE_PATH_PREFIX.len();
-        let Some(candidate) = body.get(start..start.saturating_add(32)) else {
-            break;
-        };
-        let bytes = body.as_bytes();
-        if bytes.get(start + 32).is_none_or(|next| {
-            matches!(
-                *next,
-                b'?' | b'#'
-                    | b')'
-                    | b']'
-                    | b'>'
-                    | b' '
-                    | b'\t'
-                    | b'\n'
-                    | b'\r'
-                    | b'"'
-                    | b'\''
-                    | b','
-                    | b';'
-            )
-        }) && let Ok(file_ref) = FileRef::parse(candidate)
-            && !refs.contains(&file_ref)
-        {
-            refs.push(file_ref);
-            if refs.len() > MAX_PAGE_IMAGES {
-                return Err(ImageReferenceError::TooMany);
+    for image_path_prefix in ["/wiki/image/", "/img/"] {
+        let mut search_from = 0;
+        while let Some(found) = body[search_from..].find(image_path_prefix) {
+            let start = search_from + found + image_path_prefix.len();
+            let Some(candidate) = body.get(start..start.saturating_add(32)) else {
+                break;
+            };
+            let bytes = body.as_bytes();
+            if bytes.get(start + 32).is_none_or(|next| {
+                matches!(
+                    *next,
+                    b'?' | b'#'
+                        | b')'
+                        | b']'
+                        | b'>'
+                        | b' '
+                        | b'\t'
+                        | b'\n'
+                        | b'\r'
+                        | b'"'
+                        | b'\''
+                        | b','
+                        | b';'
+                )
+            }) && let Ok(file_ref) = FileRef::parse(candidate)
+                && !refs.contains(&file_ref)
+            {
+                refs.push(file_ref);
+                if refs.len() > MAX_PAGE_IMAGES {
+                    return Err(ImageReferenceError::TooMany);
+                }
             }
+            search_from = start + 32;
         }
-        search_from = start + 32;
     }
     Ok(refs)
 }

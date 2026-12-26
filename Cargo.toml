@@ -13,6 +13,7 @@ axum = { version = "0.8.9", features = ["multipart"] }
 bson = { version = "3.1.0", default-features = false, features = ["compat-3-0-0"] }
 keel-core = { path = "../../core" }
 keel-mod-files = { path = "../../mods/files" }
+pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sqlx = { version = "0.9.1", default-features = false, features = ["migrate", "macros"] }

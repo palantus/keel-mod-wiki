@@ -492,7 +492,7 @@ components:
         revisionId: {type: integer, format: int64, nullable: true}
         title: {type: string}
         body: {type: string}
-        html: {type: string}
+        html: {type: string, description: Server-rendered HTML from the Markdown body.}
         exists: {type: boolean}
         tags: {type: array, items: {type: string}}
         rights: {type: string, description: Concatenated r and w rights.}
@@ -521,7 +521,7 @@ components:
         id: {type: string}
         title: {type: string}
         body: {type: string}
-        html: {type: string}
+        html: {type: string, description: Server-rendered HTML from the Markdown body.}
     WikiAcl:
       type: object
       required: [owner, canEdit, read, write, supportInheritance, shares]
