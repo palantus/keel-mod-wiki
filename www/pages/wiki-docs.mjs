@@ -1,6 +1,6 @@
 const elementName = 'wiki-docs-page'
 
-import {goto, stylesheets} from "../system/core.mjs"
+import {goto, setPageTitle, stylesheets} from "../system/core.mjs"
 import api from "../system/api.mjs"
 import "../components/field-ref.mjs"
 import {on, off} from "../system/events.mjs"
@@ -110,7 +110,7 @@ class Element extends HTMLElement {
   }
 
   connectedCallback() {
-    
+    setPageTitle("Documents")
     on("changed-page", elementName, this.refreshData)
   }
 

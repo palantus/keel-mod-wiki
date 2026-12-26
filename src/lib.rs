@@ -69,4 +69,10 @@ mod tests {
 
         assert!(setup_index < general_wiki_index);
     }
+
+    #[test]
+    fn documents_page_overrides_its_path_derived_title() {
+        let page = include_str!("../www/pages/wiki-docs.mjs");
+        assert!(page.contains("setPageTitle(\"Documents\")"));
+    }
 }
