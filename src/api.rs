@@ -362,8 +362,13 @@ async fn search_pages(
     }
     let author_filter = search_author_filter(&state, &filter).await?;
     let rows = sqlx::query(
-        "SELECT id, title, body, tags, owner_id, author_id, read_access, updated_at::text AS modified \
-         FROM wiki_pages ORDER BY lower(title), id LIMIT $1",
+        "SELECT page.id, page.title, page.body, page.tags, page.owner_id, page.author_id, \
+                page.read_access, page.updated_at::text AS modified, \
+                owner.name AS owner_name, author.name AS author_name \
+         FROM wiki_pages AS page \
+         LEFT JOIN users AS owner ON owner.id = page.owner_id \
+         LEFT JOIN users AS author ON author.id = page.author_id \
+         ORDER BY lower(page.title), page.id LIMIT $1",
     )
     .bind(MAX_SEARCH_CANDIDATES.saturating_add(1))
     .fetch_all(&state.pool)
@@ -382,8 +387,10 @@ async fn search_pages(
         let body: String = row.try_get("body").map_err(|_| unavailable())?;
         let tags: Vec<String> = row.try_get("tags").map_err(|_| unavailable())?;
         let owner_id: Option<String> = row.try_get("owner_id").map_err(|_| unavailable())?;
+        let owner_name: Option<String> = row.try_get("owner_name").map_err(|_| unavailable())?;
         let read_access: String = row.try_get("read_access").map_err(|_| unavailable())?;
         let author_id: Option<String> = row.try_get("author_id").map_err(|_| unavailable())?;
+        let author_name: Option<String> = row.try_get("author_name").map_err(|_| unavailable())?;
         let can_read = acl::can_access_page(&state.pool, &id, &user, "r", None)
             .await
             .map_err(|_| unavailable())?;
@@ -409,8 +416,8 @@ async fn search_pages(
             "tags": user_tags,
             "mine": owner_id.as_deref() == Some(user.id.as_str()),
             "modified": modified,
-            "owner": owner_id.map(|id| json!({"id": id})),
-            "author": author_id.map(|id| json!({"id": id}))
+            "owner": owner_id.map(|id| json!({"id": id, "name": owner_name})),
+            "author": author_id.map(|id| json!({"id": id, "name": author_name}))
         }));
     }
     Ok(Json(results))

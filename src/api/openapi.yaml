@@ -482,8 +482,8 @@ components:
         tags: {type: array, items: {type: string}}
         mine: {type: boolean}
         modified: {type: string}
-        owner: {type: object, nullable: true, properties: {id: {type: string}}}
-        author: {type: object, nullable: true, properties: {id: {type: string}}}
+        owner: {type: object, nullable: true, properties: {id: {type: string}, name: {type: string, nullable: true}}}
+        author: {type: object, nullable: true, properties: {id: {type: string}, name: {type: string, nullable: true}}}
     WikiPage:
       type: object
       required: [id, revisionId, title, body, html, exists, tags, rights, modified, revisions, author]
