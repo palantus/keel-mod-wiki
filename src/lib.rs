@@ -7,12 +7,14 @@ mod api;
 mod legacy_entity_storage_import;
 
 pub use legacy_entity_storage_import::{
+    LegacyWikiAclDefaultImportError, LegacyWikiAclDefaultImportReport,
     LegacyWikiDocumentImportError, LegacyWikiDocumentImportReport, LegacyWikiDocumentSnapshot,
     LegacyWikiImageImportReport, LegacyWikiImageSnapshot, LegacyWikiRevisionSnapshot,
     LegacyWikiSetupNoopReport, extract_legacy_wiki_images, extract_legacy_wiki_pages,
-    import_legacy_wiki_image_files, import_legacy_wiki_pages, import_legacy_wiki_pages_with_images,
-    inspect_legacy_wiki_setup_noops, rewrite_legacy_wiki_image_references,
-    validate_legacy_wiki_pages, validate_legacy_wiki_pages_with_images,
+    import_legacy_wiki_acl_defaults, import_legacy_wiki_image_files, import_legacy_wiki_pages,
+    import_legacy_wiki_pages_with_images, inspect_legacy_wiki_setup_noops,
+    rewrite_legacy_wiki_image_references, validate_legacy_wiki_pages,
+    validate_legacy_wiki_pages_with_images,
 };
 
 pub const MANIFEST_YAML: &str = include_str!("../keel.mod.yaml");

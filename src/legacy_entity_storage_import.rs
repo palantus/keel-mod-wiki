@@ -10,7 +10,12 @@ use keel_core::{
 };
 use keel_mod_files::FileRef;
 
+mod acl_defaults;
 mod db;
+pub use acl_defaults::{
+    LegacyWikiAclDefaultImportError, LegacyWikiAclDefaultImportReport,
+    import_legacy_wiki_acl_defaults,
+};
 pub use db::{
     LegacyWikiDocumentImportError, LegacyWikiDocumentImportReport, LegacyWikiImageImportReport,
     import_legacy_wiki_image_files, import_legacy_wiki_pages, import_legacy_wiki_pages_with_images,
