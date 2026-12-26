@@ -36,7 +36,7 @@ template.innerHTML = `
       </action-bar-item>
   </action-bar>
   <div id="container">
-    <h2>My documents:</h2>
+    <h2>Mine</h2>
     <div id="private"></div>
     <br>
     <h2>Shared with me:</h2>

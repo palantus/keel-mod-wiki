@@ -75,4 +75,11 @@ mod tests {
         let page = include_str!("../www/pages/wiki-docs.mjs");
         assert!(page.contains("setPageTitle(\"Documents\")"));
     }
+
+    #[test]
+    fn documents_page_labels_owned_documents_as_mine() {
+        let page = include_str!("../www/pages/wiki-docs.mjs");
+        assert!(page.contains("<h2>Mine</h2>"));
+        assert!(!page.contains("<h2>My documents:</h2>"));
+    }
 }
