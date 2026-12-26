@@ -128,6 +128,38 @@ paths:
         '400': {description: Invalid tag.}
         '403': {description: Page write denied.}
         '404': {description: Page not found.}
+  /wiki/{id}/attach-image:
+    post:
+      operationId: wikiAttachImage
+      description: Requires wiki.edit and page write ACL (or X-File-Share-Key). A missing page is created for the signed-in uploader with their Wiki defaults. Upload one multipart image file, limited to 10 MiB. The response hash is the opaque Files file reference used by /wiki/image/{hash}.
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+        - {name: X-File-Share-Key, in: header, required: false, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: {type: string, format: binary}
+      responses:
+        '200':
+          description: Uploaded image reference.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [hash]
+                properties:
+                  hash: {type: string, pattern: '^[0-9a-f]{32}$'}
+        '400': {description: Invalid page ID or upload body, or no file was provided.}
+        '403': {description: Caller is signed out or lacks page write access.}
+        '404': {description: Page was removed during upload.}
+        '413': {description: Upload exceeds 10 MiB or the user's Files quota.}
+        '415': {description: Uploaded file is not an image.}
+        '503': {description: Wiki or Files service unavailable.}
   /wiki/{id}/revisions:
     delete:
       operationId: wikiClearRevisions

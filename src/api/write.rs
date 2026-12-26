@@ -1,6 +1,7 @@
 use axum::{
     Extension, Json, Router,
-    extract::{DefaultBodyLimit, Path, State},
+    body::Body,
+    extract::{DefaultBodyLimit, FromRequest, Multipart, Path, Request, State},
     http::{HeaderMap, StatusCode},
     response::Response,
     routing::{delete, patch, post},
@@ -51,6 +52,7 @@ mod image_reference_tests {
 }
 
 const MAX_PAGE_BODY_BYTES: usize = 1_000_000;
+const MAX_IMAGE_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
 const MAX_PAGE_IMAGES: usize = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +69,11 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/wiki/{id}/revisions", delete(clear_revisions))
         .route("/wiki/{id}/revisions/", delete(clear_revisions))
         .layer(DefaultBodyLimit::max(MAX_PAGE_BODY_BYTES + 16 * 1024))
+        .merge(
+            Router::new()
+                .route("/wiki/{id}/attach-image", post(attach_image))
+                .layer(DefaultBodyLimit::max(MAX_IMAGE_UPLOAD_BYTES + 64 * 1024)),
+        )
 }
 
 #[derive(Deserialize)]
@@ -76,6 +83,250 @@ struct WritePageRequest {
     tags: Option<Value>,
     access: Option<String>,
     acl: Option<Value>,
+}
+
+async fn attach_image(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Extension(files): Extension<FilesProvider>,
+    Path(path_id): Path<String>,
+    headers: HeaderMap,
+    request: Request,
+) -> Result<Json<Value>, Response> {
+    if user.id == "guest" {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "Sign in to attach Wiki images",
+        ));
+    }
+    let id = normalize_page_id(&path_id);
+    if id.is_empty() || id.len() > 255 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "Invalid Wiki page id"));
+    }
+    authorize_existing_page_write(&state, &user, &id, &headers).await?;
+    let mut multipart = Multipart::from_request(request, &state)
+        .await
+        .map_err(|_| api_error(StatusCode::BAD_REQUEST, "Invalid Wiki image upload"))?;
+
+    let mut uploaded = None;
+    loop {
+        let field = multipart
+            .next_field()
+            .await
+            .map_err(|_| api_error(StatusCode::BAD_REQUEST, "Invalid Wiki image upload"))?;
+        let Some(field) = field else { break };
+        let Some(raw_name) = field.file_name().map(str::to_owned) else {
+            continue;
+        };
+        let name = raw_name
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or("wiki-image")
+            .to_owned();
+        let mime_type = field
+            .content_type()
+            .unwrap_or_default()
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let content = field
+            .bytes()
+            .await
+            .map_err(|_| api_error(StatusCode::BAD_REQUEST, "Invalid Wiki image upload"))?;
+        if content.len() > MAX_IMAGE_UPLOAD_BYTES {
+            return Err(api_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Wiki image exceeds the upload limit",
+            ));
+        }
+        if !mime_type.to_ascii_lowercase().starts_with("image/") {
+            return Err(api_error(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Wiki attachments must be images",
+            ));
+        }
+        uploaded = Some((name, mime_type, content));
+        break;
+    }
+    let Some((name, mime_type, content)) = uploaded else {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "No Wiki image was uploaded",
+        ));
+    };
+
+    ensure_writable_page(&state, &user, &id, &headers).await?;
+    let file_ref = files
+        .create_file_metadata(&user.id, &name, &mime_type)
+        .await
+        .map_err(file_upload_error)?;
+    if let Err(error) = files
+        .replace_content(
+            &file_ref,
+            Body::from(content),
+            MAX_IMAGE_UPLOAD_BYTES as u64,
+        )
+        .await
+    {
+        discard_unlinked_file(&files, &file_ref).await;
+        return Err(file_upload_error(error));
+    }
+
+    if let Err(error) = link_image_to_page(&state, &user, &id, &headers, &file_ref).await {
+        discard_unlinked_file(&files, &file_ref).await;
+        return Err(error);
+    }
+
+    Ok(Json(json!({"hash": file_ref.as_str()})))
+}
+
+async fn link_image_to_page(
+    state: &AppState,
+    user: &AuthenticatedUser,
+    id: &str,
+    headers: &HeaderMap,
+    file_ref: &FileRef,
+) -> Result<(), Response> {
+    let mut transaction = state.pool.begin().await.map_err(|_| unavailable())?;
+    let page_exists = sqlx::query("SELECT id FROM wiki_pages WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(|_| unavailable())?
+        .is_some();
+    if !page_exists {
+        return Err(api_error(StatusCode::NOT_FOUND, "Wiki page does not exist"));
+    }
+    let can_write = super::acl::can_access_page(
+        &state.pool,
+        id,
+        user,
+        "w",
+        headers
+            .get(FILE_SHARE_KEY_HEADER)
+            .and_then(|value| value.to_str().ok()),
+    )
+    .await
+    .map_err(|_| unavailable())?;
+    if !can_write {
+        return Err(api_error(StatusCode::FORBIDDEN, "Wiki page access denied"));
+    }
+    sqlx::query(
+        "INSERT INTO wiki_page_files (page_id, file_ref) VALUES ($1, $2) \
+         ON CONFLICT (page_id, file_ref) DO NOTHING",
+    )
+    .bind(id)
+    .bind(file_ref.as_str())
+    .execute(&mut *transaction)
+    .await
+    .map_err(|_| unavailable())?;
+    transaction.commit().await.map_err(|_| unavailable())?;
+    Ok(())
+}
+
+async fn discard_unlinked_file(files: &FilesProvider, file_ref: &FileRef) {
+    if files.delete_file(file_ref).await.is_ok() {
+        let _ = files.purge_deleted_file(file_ref).await;
+    }
+}
+
+async fn authorize_existing_page_write(
+    state: &AppState,
+    user: &AuthenticatedUser,
+    id: &str,
+    headers: &HeaderMap,
+) -> Result<(), Response> {
+    let existing: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM wiki_pages WHERE id = $1)")
+            .bind(id)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(|_| unavailable())?;
+    if !existing {
+        return Ok(());
+    }
+    let can_write = super::acl::can_access_page(
+        &state.pool,
+        id,
+        user,
+        "w",
+        headers
+            .get(FILE_SHARE_KEY_HEADER)
+            .and_then(|value| value.to_str().ok()),
+    )
+    .await
+    .map_err(|_| unavailable())?;
+    if !can_write {
+        return Err(api_error(StatusCode::FORBIDDEN, "Wiki page access denied"));
+    }
+    Ok(())
+}
+
+async fn ensure_writable_page(
+    state: &AppState,
+    user: &AuthenticatedUser,
+    id: &str,
+    headers: &HeaderMap,
+) -> Result<(), Response> {
+    let existing: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM wiki_pages WHERE id = $1)")
+            .bind(id)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(|_| unavailable())?;
+    if !existing {
+        let mut transaction = state.pool.begin().await.map_err(|_| unavailable())?;
+        let inserted = sqlx::query(
+            "INSERT INTO wiki_pages (id, owner_id, author_id, read_access, write_access) \
+             VALUES ($1, $2, $2, 'shared', 'shared') ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(id)
+        .bind(&user.id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|_| unavailable())?;
+        if inserted.rows_affected() > 0 {
+            super::acl::apply_user_default(&mut transaction, id, &user.id)
+                .await
+                .map_err(|_| unavailable())?;
+        }
+        transaction.commit().await.map_err(|_| unavailable())?;
+    }
+    let can_write = super::acl::can_access_page(
+        &state.pool,
+        id,
+        user,
+        "w",
+        headers
+            .get(FILE_SHARE_KEY_HEADER)
+            .and_then(|value| value.to_str().ok()),
+    )
+    .await
+    .map_err(|_| unavailable())?;
+    if !can_write {
+        return Err(api_error(StatusCode::FORBIDDEN, "Wiki page access denied"));
+    }
+    Ok(())
+}
+
+fn file_upload_error(error: keel_mod_files::FileContentError) -> Response {
+    match error {
+        keel_mod_files::FileContentError::TooLarge => api_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Wiki image exceeds the upload limit",
+        ),
+        keel_mod_files::FileContentError::QuotaExceeded => {
+            api_error(StatusCode::PAYLOAD_TOO_LARGE, "Files quota exceeded")
+        }
+        keel_mod_files::FileContentError::InvalidName
+        | keel_mod_files::FileContentError::InvalidMimeType => {
+            api_error(StatusCode::BAD_REQUEST, "Invalid Wiki image metadata")
+        }
+        _ => unavailable(),
+    }
 }
 
 async fn save_page(

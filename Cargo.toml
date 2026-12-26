@@ -9,7 +9,7 @@ rust-version = "1.94"
 license = "MIT"
 
 [dependencies]
-axum = "0.8.9"
+axum = { version = "0.8.9", features = ["multipart"] }
 bson = { version = "3.1.0", default-features = false, features = ["compat-3-0-0"] }
 keel-core = { path = "../../core" }
 keel-mod-files = { path = "../../mods/files" }
