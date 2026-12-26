@@ -47,3 +47,26 @@ pub fn module_definition_with_files_provider(files: FilesProvider) -> ModuleDefi
         .with_migrations(&MIGRATOR)
         .with_web_assets(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("www"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::MANIFEST_YAML;
+    use keel_core::parse_mod_manifest;
+
+    #[test]
+    fn setup_route_precedes_the_general_wiki_page_route() {
+        let manifest = parse_mod_manifest("wiki", MANIFEST_YAML).unwrap();
+        let setup_index = manifest
+            .routes
+            .iter()
+            .position(|route| route.path.as_deref() == Some("/wiki/setup"))
+            .unwrap();
+        let general_wiki_index = manifest
+            .routes
+            .iter()
+            .position(|route| route.regexp.as_deref() == Some("^/wiki/([a-zA-Z0-9-]+)"))
+            .unwrap();
+
+        assert!(setup_index < general_wiki_index);
+    }
+}

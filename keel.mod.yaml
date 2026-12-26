@@ -31,6 +31,8 @@ routes:
   - path: /wiki
     page: ../pages/wiki.mjs
     public_access: true
+  - path: /wiki/setup
+    page: ../pages/wiki-setup.mjs
   - regexp: ^/wiki/([a-zA-Z0-9-]+)
     page: ../pages/wiki.mjs
     public_access: true
@@ -39,5 +41,3 @@ routes:
     public_access: true
   - path: /wiki-docs
     page: ../pages/wiki-docs.mjs
-  - path: /wiki/setup
-    page: ../pages/wiki-setup.mjs
