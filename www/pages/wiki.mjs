@@ -162,6 +162,7 @@ class Element extends HTMLElement {
       table.before(wrapper)
       wrapper.appendChild(table)
     })
+    this.loadRenderedImages(rendered)
     this.shadowRoot.getElementById("title-edit").setAttribute("value", this.page.title)
     this.shadowRoot.getElementById("tags").setAttribute("value", this.page.tags.join(", "))
     let revisionInfo = this.page.revisionId ? ` (revision ${this.page.modified?.replace("T", " ").substring(0, 19)||"N/A"})` : ''
@@ -188,6 +189,20 @@ class Element extends HTMLElement {
     this.shadowRoot.getElementById("delete-btn").classList.toggle("hidden", !edit || this.page.revisionId)
     this.shadowRoot.getElementById("options-menu").classList.toggle("hidden", !edit || this.page.revisionId)
     this.shadowRoot.getElementById("action-bar").classList.toggle("hidden", !read)
+  }
+
+  async loadRenderedImages(root){
+    // The wiki image route is API-only and requires the auth headers, so a plain
+    // <img src> cannot load it. Fetch it through the shared API headers and swap
+    // in an object URL; failures keep the broken image and its alt text.
+    for(const img of root.querySelectorAll("img[src*=\"/wiki/image/\"]")){
+      try{
+        const res = await fetch(img.getAttribute("src"), {headers: api.getHeaders(false)})
+        if(!res.ok) continue
+        img.src = URL.createObjectURL(await res.blob())
+      } catch(err){
+      }
+    }
   }
 
   editClicked(){

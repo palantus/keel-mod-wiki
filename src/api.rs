@@ -755,7 +755,11 @@ pub(super) async fn render_page_body(
             }
         }
     }
-    Ok(markdown::render_body(body, &titles))
+    Ok(markdown::render_body(
+        body,
+        &titles,
+        &state.public_urls.api_url,
+    ))
 }
 
 fn api_error(status: StatusCode, error: &'static str) -> Response {
@@ -772,8 +776,10 @@ mod markdown_rendering_tests {
 
     use super::markdown::render_body;
 
+    const TEST_API_BASE: &str = "http://localhost:18080/api";
+
     fn render(body: &str) -> String {
-        render_body(body, &HashMap::new())
+        render_body(body, &HashMap::new(), TEST_API_BASE)
     }
 
     #[test]
@@ -813,11 +819,20 @@ mod markdown_rendering_tests {
     }
 
     #[test]
-    fn rewrites_legacy_inline_image_paths_to_the_wiki_reader() {
+    fn rewrites_image_paths_to_absolute_api_urls() {
         let file_ref = "0123456789abcdef0123456789abcdef";
-        let html = render(&format!("![diagram](/img/{file_ref}?shareKey=legacy)"));
+        for destination in [
+            format!("/img/{file_ref}?shareKey=legacy"),
+            format!("/wiki/image/{file_ref}"),
+            format!("/api/wiki/image/{file_ref}"),
+        ] {
+            let html = render(&format!("![diagram]({destination})"));
 
-        assert!(html.contains(&format!("src=\"/wiki/image/{file_ref}\"")));
+            assert!(
+                html.contains(&format!("src=\"{TEST_API_BASE}/wiki/image/{file_ref}\"")),
+                "{html}"
+            );
+        }
     }
 
     #[test]
@@ -832,7 +847,7 @@ mod markdown_rendering_tests {
     fn uses_actual_title_for_existing_wiki_pages() {
         let titles =
             HashMap::from([("project-overview".to_owned(), "Project Overview".to_owned())]);
-        let html = render_body("[[project-overview]]", &titles);
+        let html = render_body("[[project-overview]]", &titles, TEST_API_BASE);
 
         assert!(html.contains("href=\"/wiki/project-overview\">Project Overview</a>"));
     }

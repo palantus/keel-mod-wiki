@@ -31,7 +31,7 @@ pub(super) fn wiki_page_link_ids(body: &str) -> Vec<String> {
     ids
 }
 
-pub(super) fn render_body(body: &str, titles: &HashMap<String, String>) -> String {
+pub(super) fn render_body(body: &str, titles: &HashMap<String, String>, api_base: &str) -> String {
     let source = expand_wiki_links(body, titles);
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
@@ -60,7 +60,7 @@ pub(super) fn render_body(body: &str, titles: &HashMap<String, String>) -> Strin
             id,
         }) => Event::Start(Tag::Image {
             link_type,
-            dest_url: markdown_image_destination(&dest_url).into(),
+            dest_url: markdown_image_destination(&dest_url, api_base).into(),
             title,
             id,
         }),
@@ -351,16 +351,27 @@ fn safe_markdown_url(destination: &str) -> bool {
     )
 }
 
-fn markdown_image_destination(destination: &str) -> String {
-    let Some(file_ref) = destination.strip_prefix("/img/") else {
+/// Resolve a Markdown image destination to the public API image route.
+///
+/// Accepts the legacy editor `/img/<ref>` form, the reader `/wiki/image/<ref>`
+/// form, and the legacy-import `/api/wiki/image/<ref>` form, and normalizes all
+/// of them under the configured public API base. The image route lives on the
+/// API host or `/api` prefix, not on the site host, so the rendered `src` must
+/// be absolute for the browser to load it.
+fn markdown_image_destination(destination: &str, api_base: &str) -> String {
+    let reference = destination
+        .strip_prefix("/img/")
+        .or_else(|| destination.strip_prefix("/wiki/image/"))
+        .or_else(|| destination.strip_prefix("/api/wiki/image/"));
+    let Some(reference) = reference else {
         return if safe_markdown_url(destination) {
             destination.to_owned()
         } else {
             "#".to_owned()
         };
     };
-    let file_ref = file_ref.split(['?', '#']).next().unwrap_or_default();
+    let file_ref = reference.split(['?', '#']).next().unwrap_or_default();
     FileRef::parse(file_ref)
-        .map(|file_ref| format!("/wiki/image/{}", file_ref.as_str()))
+        .map(|file_ref| format!("{api_base}/wiki/image/{}", file_ref.as_str()))
         .unwrap_or_else(|_| "#".to_owned())
 }
