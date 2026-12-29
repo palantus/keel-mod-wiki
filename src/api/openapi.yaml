@@ -33,6 +33,7 @@ paths:
               schema:
                 type: array
                 items: {$ref: '#/components/schemas/WikiPageSummary'}
+        '503': {description: Wiki result limit exceeded or service unavailable.}
   /wiki/exists:
     get:
       operationId: wikiPageExists
@@ -77,7 +78,7 @@ paths:
       - {name: id, in: path, required: true, schema: {type: string}}
     get:
       operationId: wikiGetPage
-      description: Requires wiki.read. Page-level read ACL applies; X-File-Share-Key may grant access. revision selects a page revision. A missing page returns the null-page representation, not 404.
+      description: Requires wiki.read. Page-level read ACL applies; X-File-Share-Key may grant access. revision selects a page revision. A missing page or revision returns the null-page representation, not 404.
       parameters:
         - {name: revision, in: query, required: false, schema: {type: integer, format: int64}}
         - {name: X-File-Share-Key, in: header, required: false, schema: {type: string}}
@@ -154,7 +155,7 @@ paths:
                 required: [hash]
                 properties:
                   hash: {type: string, pattern: '^[0-9a-f]{32}$'}
-        '400': {description: Invalid page ID or upload body, or no file was provided.}
+        '400': {description: Invalid page ID or upload body, no file was provided, or the Files provider rejected the image metadata.}
         '403': {description: Caller is signed out or lacks page write access.}
         '404': {description: Page was removed during upload.}
         '413': {description: Upload exceeds 10 MiB or the user's Files quota.}
@@ -277,6 +278,7 @@ paths:
             schema: {type: object, properties: {name: {type: string, maxLength: 255}, rights: {type: string}}}
       responses:
         '200': {description: Created share and URL/key., content: {application/json: {schema: {$ref: '#/components/schemas/WikiShare'}}}}
+        '400': {description: Share name is too long.}
         '403': {description: Authentication or page write denied.}
         '404': {description: Page not found.}
   /acl/wiki/{id}/share/{share_id}:
@@ -338,6 +340,7 @@ paths:
       description: Same request and response contract as GET /wiki.
       responses:
         '200': {$ref: '#/paths/~1wiki/get/responses/200'}
+        '503': {$ref: '#/paths/~1wiki/get/responses/503'}
   /wiki/exists/:
     get:
       summary: Check page existence (trailing-slash alias)
