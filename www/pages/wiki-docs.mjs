@@ -16,13 +16,61 @@ export let stateColors = {error: "red", timeout: "red", done: "green", ready: "b
 const template = document.createElement('template');
 template.innerHTML = `
   <style>
-    #container{
-        /*padding-top: 55px;*/
-        position: relative;
-        padding: 10px;
+    :host { display: block; }
+    #container {
+      position: relative;
+      padding: 16px 20px 24px;
     }
-    div.doc-container{
-      margin-bottom: 3px;
+    .document-section + .document-section { margin-top: 24px; }
+    .section-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 10px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+    .section-header h2 {
+      margin: 0;
+      font-size: 1.05rem;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+    .section-count {
+      color: var(--text-secondary);
+      font-size: 0.78rem;
+      white-space: nowrap;
+    }
+    .doc-list { display: grid; gap: 8px; }
+    div.doc-container {
+      margin-bottom: 0;
+      padding: 10px 12px;
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      background: var(--surface);
+      transition: background 140ms ease, border-color 140ms ease;
+    }
+    div.doc-container:hover {
+      border-color: rgba(255, 255, 255, 0.18);
+      background: var(--surface-hover);
+    }
+    field-ref { display: block; font-weight: 550; }
+    .doc-meta {
+      margin-top: 3px;
+      color: var(--text-secondary);
+      font-size: 0.78rem;
+      line-height: 1.35;
+    }
+    .empty-state {
+      margin: 0;
+      padding: 12px;
+      border: 1px dashed var(--border-subtle);
+      border-radius: var(--radius-sm);
+      color: var(--text-secondary);
+    }
+    @media (max-width: 640px) {
+      #container { padding: 12px; }
     }
   </style>
 
@@ -36,11 +84,20 @@ template.innerHTML = `
       </action-bar-item>
   </action-bar>
   <div id="container">
-    <h2>Mine</h2>
-    <div id="private"></div>
-    <br>
-    <h2>Shared with me:</h2>
-    <div id="shared"></div>
+    <section class="document-section">
+      <div class="section-header">
+        <h2>Mine</h2>
+        <span class="section-count" id="private-count"></span>
+      </div>
+      <div class="doc-list" id="private"></div>
+    </section>
+    <section class="document-section">
+      <div class="section-header">
+        <h2>Shared with me</h2>
+        <span class="section-count" id="shared-count"></span>
+      </div>
+      <div class="doc-list" id="shared"></div>
+    </section>
   </div>
 
   <dialog-component title="New document" id="new-dialog">
@@ -70,21 +127,37 @@ class Element extends HTMLElement {
   async refreshData(){
     let me = await getUser();
     let results = await api.get(`wiki/search?filter=tag:doc`)
-    this.shadowRoot.getElementById("private").innerHTML = results.filter(p => p.mine)
-                                                                 .sort((a, b) => (a.title||a.id)?.toLowerCase() < (b.title||b.id)?.toLowerCase() ? -1 : 1)
-                                                                 .map(p => `
-      <div class="doc-container">
-        <field-ref ref="/wiki/${p.id}" title="Last modified by ${p.author?.id == me.id ? "you" : p.author?.name||"Unknown"} at ${p.modified?.replace("T", " ").substring(0, 16)}">${p.title || p.id}</field-ref>
-      </div>
-    `).join("")
+    const byTitle = (a, b) => String(a.title || a.id || "").toLowerCase()
+      .localeCompare(String(b.title || b.id || "").toLowerCase())
+    const privateDocuments = results.filter(p => p.mine).sort(byTitle)
+    const sharedDocuments = results.filter(p => !p.mine).sort(byTitle)
 
-    this.shadowRoot.getElementById("shared").innerHTML = results.filter(p => !p.mine)
-                                                                 .sort((a, b) => (a.title||a.id)?.toLowerCase() < (b.title||b.id)?.toLowerCase() ? -1 : 1)
-                                                                 .map(p => `
+    const renderGroup = (targetId, countId, documents, emptyMessage, describe) => {
+      const target = this.shadowRoot.getElementById(targetId)
+      target.innerHTML = documents.length ? documents.map(p => {
+        const details = describe(p)
+        return `
       <div class="doc-container">
-        <field-ref ref="/wiki/${p.id}" title="Owned by ${p.owner?.name||"Unknown"} and last modified by ${p.author?.name||"Unknown"} at ${p.modified?.replace("T", " ").substring(0, 16)}">${p.title || p.id}</field-ref>
+        <field-ref ref="/wiki/${p.id}" title="${details}">${p.title || p.id}</field-ref>
+        <div class="doc-meta">${details}</div>
       </div>
-    `).join("")
+    `
+      }).join("") : `<p class="empty-state">${emptyMessage}</p>`
+      this.shadowRoot.getElementById(countId).textContent =
+        `${documents.length} document${documents.length === 1 ? "" : "s"}`
+    }
+
+    renderGroup("private", "private-count", privateDocuments, "No documents yet.", p => {
+      const author = p.author?.id == me.id ? "you" : p.author?.name || "Unknown"
+      const modified = p.modified?.replace("T", " ").substring(0, 16) || "Unknown"
+      return `Last modified by ${author} at ${modified}`
+    })
+    renderGroup("shared", "shared-count", sharedDocuments, "Nothing shared with you yet.", p => {
+      const owner = p.owner?.name || "Unknown"
+      const author = p.author?.name || "Unknown"
+      const modified = p.modified?.replace("T", " ").substring(0, 16) || "Unknown"
+      return `Owned by ${owner} · Last modified by ${author} at ${modified}`
+    })
   }
 
   newClicked(){
