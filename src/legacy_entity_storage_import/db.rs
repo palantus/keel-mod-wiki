@@ -190,6 +190,10 @@ pub async fn import_legacy_wiki_image_files(
         skipped_ownerless_file_relationships: 0,
         skipped_ownerless_files_with_blob: 0,
         skipped_ownerless_file_shares: 0,
+        skipped_multi_owner_files: 0,
+        skipped_multi_owner_file_relationships: 0,
+        skipped_multi_owner_files_with_blob: 0,
+        skipped_multi_owner_file_shares: 0,
         unsupported_property_count: 0,
         unsupported_relation_count: 0,
     };
