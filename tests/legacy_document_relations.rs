@@ -527,7 +527,7 @@ fn rejects_text_property_on_wiki_page() {
 }
 
 #[test]
-fn rejects_timestamp_property_on_wiki_page() {
+fn ignores_timestamp_property_on_wiki_page() {
     let mut snapshot = document_snapshot();
     snapshot
         .properties
@@ -535,11 +535,23 @@ fn rejects_timestamp_property_on_wiki_page() {
         .expect("page properties")
         .insert("timestamp".to_owned(), Bson::Int32(42));
 
-    let error = extract_legacy_wiki_pages(&snapshot)
-        .expect_err("the timestamp exception is limited to Wiki revisions");
+    let pages = extract_legacy_wiki_pages(&snapshot)
+        .expect("the legacy timestamp property on a Wiki page is ignored");
 
+    assert_eq!(pages.len(), 1);
+
+    snapshot
+        .properties
+        .get_mut(&1)
+        .expect("page properties")
+        .insert(
+            "zz-unapproved".to_owned(),
+            Bson::String("unread".to_owned()),
+        );
+    let error = extract_legacy_wiki_pages(&snapshot)
+        .expect_err("other unknown Wiki page properties remain rejected");
     assert!(error.contains("storage ID 1"));
-    assert!(error.contains("timestamp"));
+    assert!(error.contains("zz-unapproved"));
 }
 
 #[test]

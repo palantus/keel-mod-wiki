@@ -239,7 +239,10 @@ pub fn extract_legacy_wiki_pages(
             .ok_or_else(|| invalid(*storage_id, "properties"))?;
         if let Some(property) = properties
             .keys()
-            .find(|property| !ALLOWED_PROPERTIES.contains(&property.as_str()))
+            // Legacy Page.toObj() does not consume this page timestamp.
+            .find(|property| {
+                !ALLOWED_PROPERTIES.contains(&property.as_str()) && property.as_str() != "timestamp"
+            })
         {
             return Err(invalid(*storage_id, property));
         }
