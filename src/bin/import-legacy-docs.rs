@@ -47,6 +47,11 @@ async fn import_source(source: &str) -> Result<(), Box<dyn Error>> {
         .values()
         .filter(|tags| tags.contains("wiki") && tags.contains("legacy"))
         .count();
+    let empty_user_tag_markers_ignored = snapshot
+        .tags
+        .values()
+        .filter(|tags| tags.contains("wiki") && tags.contains("user-"))
+        .count();
     let documents = extract_legacy_wiki_pages(&snapshot)?;
     let images = extract_legacy_wiki_images(&snapshot, &documents)?;
     validate_legacy_wiki_pages(&documents)?;
@@ -99,9 +104,10 @@ async fn import_source(source: &str) -> Result<(), Box<dyn Error>> {
         println!("source_file={} records={}", file.file_name, file.records);
     }
     println!(
-        "legacy Wiki import: candidates={} legacy_marker_tags_ignored={} imported={} unchanged={} revisions_imported={} revisions_unchanged={} images_imported={} images_unchanged={} image_payload_bytes_verified={} page_image_links_imported={} page_image_links_unchanged={} revision_image_links_imported={} revision_image_links_unchanged={} empty_wikisetup_noop={} empty_mywikisetup_noop={}",
+        "legacy Wiki import: candidates={} legacy_marker_tags_ignored={} empty_user_tag_markers_ignored={} imported={} unchanged={} revisions_imported={} revisions_unchanged={} images_imported={} images_unchanged={} image_payload_bytes_verified={} page_image_links_imported={} page_image_links_unchanged={} revision_image_links_imported={} revision_image_links_unchanged={} empty_wikisetup_noop={} empty_mywikisetup_noop={}",
         candidate_records,
         legacy_marker_tags_ignored,
+        empty_user_tag_markers_ignored,
         report.inserted,
         report.unchanged,
         report.revisions_inserted,

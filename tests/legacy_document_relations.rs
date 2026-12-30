@@ -76,6 +76,7 @@ fn extracts_page_revisions_as_history_instead_of_duplicate_pages() {
         30,
         BTreeSet::from([
             "legacy".to_owned(),
+            "user-".to_owned(),
             "user-revision".to_owned(),
             "wiki".to_owned(),
             "revision".to_owned(),
@@ -334,6 +335,11 @@ fn ignores_legacy_marker_tag_on_wiki_pages() {
         .get_mut(&1)
         .expect("document tags exist")
         .insert("legacy".to_owned());
+    snapshot
+        .tags
+        .get_mut(&1)
+        .expect("document tags exist")
+        .insert("user-".to_owned());
 
     let pages = extract_legacy_wiki_pages(&snapshot)
         .expect("the legacy marker is metadata, not a user-facing Wiki tag");

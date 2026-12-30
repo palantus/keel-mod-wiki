@@ -251,7 +251,7 @@ pub fn extract_legacy_wiki_pages(
         }
 
         for source_tag in source_tags {
-            if source_tag == "wiki" || source_tag == "legacy" {
+            if source_tag == "wiki" || source_tag == "legacy" || source_tag == "user-" {
                 continue;
             }
             let Some(tag) = source_tag.strip_prefix("user-") else {
@@ -335,7 +335,7 @@ pub fn extract_legacy_wiki_pages(
 
         let mut tags = source_tags
             .iter()
-            .filter_map(|tag| tag.strip_prefix("user-"))
+            .filter_map(|tag| tag.strip_prefix("user-").filter(|tag| !tag.is_empty()))
             .map(str::to_owned)
             .collect::<Vec<_>>();
         tags.sort();
@@ -600,7 +600,7 @@ fn extract_legacy_wiki_revision(
     }
     let mut user_tags = Vec::new();
     for tag in tags {
-        if tag == "wiki" || tag == "revision" || tag == "legacy" {
+        if tag == "wiki" || tag == "revision" || tag == "legacy" || tag == "user-" {
             continue;
         }
         let Some(tag) = tag.strip_prefix("user-") else {
