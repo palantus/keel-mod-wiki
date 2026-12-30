@@ -8,6 +8,10 @@ The Wiki module owns Wiki page metadata and content, page access rules, search/t
 
 The module registers separate open, authenticated, read, edit, and setup routes with their corresponding policies. Its menu and browser-page routes are in `keel.mod.yaml`; backend routes are registered in `src/api.rs` and its submodules. This is a separate Cargo package with local path dependencies on `../../core` and `../../mods/files`.
 
+## Legacy migration
+
+The legacy Wiki importer preserves revisions linked directly from a page. It ignores revision-to-revision links only when both endpoints are `wiki` + `revision` entities with exactly one matching page-parent relation for the same Wiki page ID. Other incoming or outgoing relation shapes remain validation errors. The legacy runtime does not expose revision children in revision responses and removes them when storing a revision; regression tests cover this narrow omission and reject revision links from non-revision sources.
+
 ## Development and tests
 
 Run from this package directory:

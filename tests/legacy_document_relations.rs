@@ -115,13 +115,98 @@ fn extracts_page_revisions_as_history_instead_of_duplicate_pages() {
         target_id: 11,
         relation: "author".to_owned(),
     });
+    snapshot.tags.insert(
+        31,
+        BTreeSet::from(["wiki".to_owned(), "revision".to_owned()]),
+    );
+    snapshot
+        .properties
+        .insert(31, snapshot.properties.get(&30).unwrap().clone());
+    snapshot.relations.insert(LegacyEntityStorageRelation {
+        source_id: 1,
+        target_id: 31,
+        relation: "revision".to_owned(),
+    });
+    snapshot.relations.insert(LegacyEntityStorageRelation {
+        source_id: 31,
+        target_id: 30,
+        relation: "revision".to_owned(),
+    });
+    snapshot.relations.insert(LegacyEntityStorageRelation {
+        source_id: 31,
+        target_id: 10,
+        relation: "owner".to_owned(),
+    });
+    snapshot.relations.insert(LegacyEntityStorageRelation {
+        source_id: 31,
+        target_id: 11,
+        relation: "author".to_owned(),
+    });
 
-    let documents = extract_legacy_wiki_pages(&snapshot).unwrap();
+    let documents = extract_legacy_wiki_pages(&snapshot)
+        .expect("revision-to-revision links should not block importing page revisions");
     assert_eq!(documents.len(), 1);
     assert_eq!(documents[0].id, "private-doc");
-    assert_eq!(documents[0].revisions.len(), 1);
+    assert_eq!(documents[0].revisions.len(), 2);
     assert_eq!(documents[0].revisions[0].title, "Previous title");
     assert_eq!(documents[0].revisions[0].body, "previous body");
+}
+
+#[test]
+fn rejects_revision_links_from_non_revision_sources() {
+    let mut snapshot = document_snapshot();
+    snapshot.tags.insert(
+        30,
+        BTreeSet::from(["wiki".to_owned(), "revision".to_owned()]),
+    );
+    snapshot.properties.insert(
+        30,
+        BTreeMap::from([
+            (
+                "acl".to_owned(),
+                Bson::String("r:private;w:private".to_owned()),
+            ),
+            ("body".to_owned(), Bson::String("previous body".to_owned())),
+            (
+                "created".to_owned(),
+                Bson::String("2024-01-01T00:00:00.000".to_owned()),
+            ),
+            ("id".to_owned(), Bson::String("private-doc".to_owned())),
+            (
+                "modified".to_owned(),
+                Bson::String("2024-01-02T00:00:00.000".to_owned()),
+            ),
+            (
+                "title".to_owned(),
+                Bson::String("Previous title".to_owned()),
+            ),
+        ]),
+    );
+    snapshot.relations.insert(LegacyEntityStorageRelation {
+        source_id: 1,
+        target_id: 30,
+        relation: "revision".to_owned(),
+    });
+    snapshot.relations.insert(LegacyEntityStorageRelation {
+        source_id: 40,
+        target_id: 30,
+        relation: "revision".to_owned(),
+    });
+    snapshot.relations.insert(LegacyEntityStorageRelation {
+        source_id: 30,
+        target_id: 10,
+        relation: "owner".to_owned(),
+    });
+    snapshot.relations.insert(LegacyEntityStorageRelation {
+        source_id: 30,
+        target_id: 11,
+        relation: "author".to_owned(),
+    });
+
+    let error = extract_legacy_wiki_pages(&snapshot)
+        .expect_err("only the exact page-parent revision edge is supported");
+    assert!(error.contains("storage ID 30"));
+    assert!(error.contains("relation"));
 }
 
 #[test]

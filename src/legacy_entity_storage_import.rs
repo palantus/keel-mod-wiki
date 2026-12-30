@@ -616,9 +616,23 @@ fn extract_legacy_wiki_revision(
         .iter()
         .filter(|relation| relation.target_id == revision_storage_id)
         .collect::<Vec<_>>();
-    if incoming.len() != 1
-        || incoming[0].source_id != page_storage_id
-        || incoming[0].relation != "revision"
+    let expected_page_parent_count = incoming
+        .iter()
+        .filter(|relation| relation.source_id == page_storage_id && relation.relation == "revision")
+        .count();
+    if expected_page_parent_count != 1
+        || incoming.iter().any(|relation| {
+            let is_expected_page_parent =
+                relation.source_id == page_storage_id && relation.relation == "revision";
+            !is_expected_page_parent
+                && !(relation.relation == "revision"
+                    && relation.source_id != revision_storage_id
+                    && snapshot
+                        .tags
+                        .get(&relation.source_id)
+                        .is_some_and(|tags| tags.contains("wiki") && tags.contains("revision"))
+                    && has_matching_page_parent(snapshot, relation.source_id, page_id))
+        })
     {
         return Err(invalid(revision_storage_id, "relation"));
     }
@@ -653,6 +667,13 @@ fn extract_legacy_wiki_revision(
                 image_hashes.insert(hash.to_owned());
                 image_storage_ids.insert(relation.target_id);
             }
+            "revision"
+                if relation.target_id != revision_storage_id
+                    && snapshot
+                        .tags
+                        .get(&relation.target_id)
+                        .is_some_and(|tags| tags.contains("wiki") && tags.contains("revision"))
+                    && has_matching_page_parent(snapshot, relation.target_id, page_id) => {}
             _ => return Err(invalid(revision_storage_id, "relation")),
         }
     }
@@ -690,6 +711,41 @@ fn extract_legacy_wiki_revision(
         image_hashes,
         image_storage_ids,
     ))
+}
+
+fn has_matching_page_parent(
+    snapshot: &LegacyEntityStorageSnapshot,
+    revision_storage_id: u64,
+    page_id: &str,
+) -> bool {
+    let Some(revision_id) = snapshot
+        .properties
+        .get(&revision_storage_id)
+        .and_then(|properties| properties.get("id"))
+        .and_then(Bson::as_str)
+        .filter(|revision_id| *revision_id == page_id)
+    else {
+        return false;
+    };
+    let matching_parents = snapshot
+        .relations
+        .iter()
+        .filter(|relation| {
+            relation.target_id == revision_storage_id
+                && relation.relation == "revision"
+                && snapshot
+                    .tags
+                    .get(&relation.source_id)
+                    .is_some_and(|tags| tags.contains("wiki") && !tags.contains("revision"))
+                && snapshot
+                    .properties
+                    .get(&relation.source_id)
+                    .and_then(|properties| properties.get("id"))
+                    .and_then(Bson::as_str)
+                    == Some(revision_id)
+        })
+        .count();
+    matching_parents == 1
 }
 
 fn legacy_image_references(body: &str) -> BTreeSet<&str> {
