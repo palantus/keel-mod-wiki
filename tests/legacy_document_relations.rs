@@ -74,7 +74,12 @@ fn extracts_page_revisions_as_history_instead_of_duplicate_pages() {
     let mut snapshot = document_snapshot();
     snapshot.tags.insert(
         30,
-        BTreeSet::from(["wiki".to_owned(), "revision".to_owned()]),
+        BTreeSet::from([
+            "legacy".to_owned(),
+            "user-revision".to_owned(),
+            "wiki".to_owned(),
+            "revision".to_owned(),
+        ]),
     );
     snapshot.properties.insert(
         30,
@@ -150,6 +155,7 @@ fn extracts_page_revisions_as_history_instead_of_duplicate_pages() {
     assert_eq!(documents[0].revisions.len(), 2);
     assert_eq!(documents[0].revisions[0].title, "Previous title");
     assert_eq!(documents[0].revisions[0].body, "previous body");
+    assert_eq!(documents[0].revisions[0].tags, ["revision"]);
 }
 
 #[test]
@@ -318,4 +324,29 @@ fn ignores_user_doc_tags_without_a_wiki_entity_tag() {
     let pages = extract_legacy_wiki_pages(&snapshot)
         .expect("non-Wiki user tags are outside the Wiki importer");
     assert!(pages.is_empty());
+}
+
+#[test]
+fn ignores_legacy_marker_tag_on_wiki_pages() {
+    let mut snapshot = document_snapshot();
+    snapshot
+        .tags
+        .get_mut(&1)
+        .expect("document tags exist")
+        .insert("legacy".to_owned());
+
+    let pages = extract_legacy_wiki_pages(&snapshot)
+        .expect("the legacy marker is metadata, not a user-facing Wiki tag");
+    assert_eq!(pages.len(), 1);
+    assert_eq!(pages[0].tags, ["doc"]);
+
+    snapshot
+        .tags
+        .get_mut(&1)
+        .expect("document tags exist")
+        .insert("unrecognized".to_owned());
+    let error = extract_legacy_wiki_pages(&snapshot)
+        .expect_err("unrecognized non-user tags must remain fail-closed");
+    assert!(error.contains("storage ID 1"));
+    assert!(error.contains("tag"));
 }

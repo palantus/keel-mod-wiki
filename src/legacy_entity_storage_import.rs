@@ -204,7 +204,8 @@ fn invalid_setup(_storage_id: u64, field: &str) -> String {
 ///
 /// This deliberately keeps the legacy Markdown body and does not import the
 /// derived legacy HTML. Unsupported properties, tags, relations, and ACLs fail
-/// closed rather than being silently discarded.
+/// closed rather than being silently discarded. The explicit `legacy` marker
+/// is source metadata and is ignored for pages and revisions.
 pub fn extract_legacy_wiki_pages(
     snapshot: &LegacyEntityStorageSnapshot,
 ) -> Result<Vec<LegacyWikiDocumentSnapshot>, String> {
@@ -250,7 +251,7 @@ pub fn extract_legacy_wiki_pages(
         }
 
         for source_tag in source_tags {
-            if source_tag == "wiki" {
+            if source_tag == "wiki" || source_tag == "legacy" {
                 continue;
             }
             let Some(tag) = source_tag.strip_prefix("user-") else {
@@ -599,7 +600,7 @@ fn extract_legacy_wiki_revision(
     }
     let mut user_tags = Vec::new();
     for tag in tags {
-        if tag == "wiki" || tag == "revision" {
+        if tag == "wiki" || tag == "revision" || tag == "legacy" {
             continue;
         }
         let Some(tag) = tag.strip_prefix("user-") else {
