@@ -339,7 +339,7 @@ fn extraction_error_diagnostics_include_storage_id_and_redact_source_values() {
         BTreeMap::from([("source-property-marker".to_owned(), Bson::Null)]),
     );
     let setup_error = inspect_legacy_wiki_setup_noops(&setup).unwrap_err();
-    assert!(!setup_error.contains("987654321"));
+    assert!(setup_error.contains("987654321"));
     assert!(!setup_error.contains("source-property-marker"));
 }
 

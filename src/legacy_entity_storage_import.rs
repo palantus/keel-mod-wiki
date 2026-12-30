@@ -106,13 +106,16 @@ impl fmt::Debug for LegacyWikiImageSnapshot {
 pub struct LegacyWikiSetupNoopReport {
     pub global_setup_records: usize,
     pub user_setup_records: usize,
+    pub ignored_enable_public_pages_properties: usize,
 }
 
 /// Count only Wiki setup records whose state has no API-visible payload.
 ///
 /// The legacy setup models serialize to empty objects and ignore PATCH bodies.
-/// Their tag-only/global or single-user-relation shapes are therefore reported
-/// as response-equivalent no-ops, not imported database rows.
+/// The global setup's unused `enablePublicPages` property is ignored and
+/// counted; other persisted properties remain unsupported. Their tag-only/
+/// global or single-user-relation shapes are reported as response-equivalent
+/// no-ops, not imported database rows.
 pub fn inspect_legacy_wiki_setup_noops(
     snapshot: &LegacyEntityStorageSnapshot,
 ) -> Result<LegacyWikiSetupNoopReport, String> {
@@ -128,12 +131,18 @@ pub fn inspect_legacy_wiki_setup_noops(
         if is_global_setup == is_user_setup || tags.len() != 1 {
             return Err(invalid_setup(*storage_id, "tag"));
         }
-        if snapshot
-            .properties
-            .get(storage_id)
-            .is_some_and(|properties| !properties.is_empty())
-        {
+        let properties = snapshot.properties.get(storage_id);
+        if properties.is_some_and(|properties| {
+            properties
+                .keys()
+                .any(|property| !(is_global_setup && property.as_str() == "enablePublicPages"))
+        }) {
             return Err(invalid_setup(*storage_id, "properties"));
+        }
+        if is_global_setup
+            && properties.is_some_and(|properties| properties.contains_key("enablePublicPages"))
+        {
+            report.ignored_enable_public_pages_properties += 1;
         }
         if snapshot
             .history
@@ -196,8 +205,8 @@ pub fn inspect_legacy_wiki_setup_noops(
     Ok(report)
 }
 
-fn invalid_setup(_storage_id: u64, field: &str) -> String {
-    format!("legacy Wiki setup record has invalid {field}")
+fn invalid_setup(storage_id: u64, field: &str) -> String {
+    format!("legacy Wiki setup storage ID {storage_id} has invalid {field}")
 }
 
 /// Extract simple legacy Wiki page shapes supported by the importer.
