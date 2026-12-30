@@ -386,3 +386,31 @@ fn imports_wiki_page_with_missing_title_as_its_id() {
     assert_eq!(pages.len(), 1);
     assert_eq!(pages[0].title, "private-doc");
 }
+
+#[test]
+fn imports_ownerless_wiki_pages_with_admin_as_owner() {
+    let mut snapshot = document_snapshot();
+    snapshot
+        .relations
+        .retain(|relation| !(relation.source_id == 1 && relation.relation == "owner"));
+
+    let pages = extract_legacy_wiki_pages(&snapshot)
+        .expect("an ownerless Wiki page should default to the admin owner");
+    assert_eq!(pages.len(), 1);
+    assert_eq!(pages[0].owner_id, "admin");
+}
+
+#[test]
+fn rejects_wiki_pages_with_multiple_owner_relations() {
+    let mut snapshot = document_snapshot();
+    snapshot.relations.insert(LegacyEntityStorageRelation {
+        source_id: 1,
+        target_id: 11,
+        relation: "owner".to_owned(),
+    });
+
+    let error = extract_legacy_wiki_pages(&snapshot)
+        .expect_err("only pages with no owner relation may default to admin");
+    assert!(error.contains("storage ID 1"));
+    assert!(error.contains("owner"));
+}

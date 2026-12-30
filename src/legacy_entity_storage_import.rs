@@ -378,7 +378,7 @@ pub fn extract_legacy_wiki_pages(
             linked_image_hashes: linked_image_hashes.into_iter().collect(),
             linked_image_storage_ids: linked_image_storage_ids.into_iter().collect(),
             revisions,
-            owner_id: related_user_id(snapshot, *storage_id, "owner")?,
+            owner_id: page_owner_id(snapshot, *storage_id)?,
             author_id: related_user_id(snapshot, *storage_id, "author")?,
             acl_rules,
             read_access: read_access.to_owned(),
@@ -802,6 +802,21 @@ fn access_mode_name(mode: &AccessMode) -> &'static str {
         AccessMode::Users => "users",
         AccessMode::Inherit => "inherit",
     }
+}
+
+fn page_owner_id(
+    snapshot: &LegacyEntityStorageSnapshot,
+    page_storage_id: u64,
+) -> Result<String, String> {
+    let has_owner_relation = snapshot
+        .relations
+        .iter()
+        .any(|relation| relation.source_id == page_storage_id && relation.relation == "owner");
+    if !has_owner_relation {
+        return Ok("admin".to_owned());
+    }
+
+    related_user_id(snapshot, page_storage_id, "owner")
 }
 
 fn related_user_id(
