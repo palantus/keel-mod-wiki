@@ -11,6 +11,7 @@ use super::{
     LegacyWikiDocumentSnapshot, LegacyWikiRevisionSnapshot, access_for_right, access_mode_name,
     rewrite_legacy_wiki_image_references,
 };
+use crate::api::image_file_refs;
 use keel_mod_files::{FileRef, LegacyFileSnapshot, LegacyFilesImportSnapshot, import_legacy_files};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +22,8 @@ pub struct LegacyWikiDocumentImportReport {
     pub revisions_unchanged: usize,
     pub image_links_inserted: usize,
     pub image_links_unchanged: usize,
+    pub revision_image_links_inserted: usize,
+    pub revision_image_links_unchanged: usize,
 }
 
 #[derive(Default, Clone, PartialEq, Eq)]
@@ -108,6 +111,7 @@ impl From<sqlx::Error> for LegacyWikiDocumentImportError {
 struct PreparedDocument<'a> {
     document: &'a LegacyWikiDocumentSnapshot,
     body: String,
+    image_refs: Vec<FileRef>,
     tags: Vec<String>,
     revisions: Vec<PreparedRevision<'a>>,
     created_at_utc: String,
@@ -117,6 +121,7 @@ struct PreparedDocument<'a> {
 struct PreparedRevision<'a> {
     revision: &'a LegacyWikiRevisionSnapshot,
     body: String,
+    image_refs: Vec<FileRef>,
     tags: Vec<String>,
     created_at_utc: String,
 }
@@ -285,6 +290,9 @@ pub async fn import_legacy_wiki_pages_with_images(
         .collect::<Vec<_>>();
     let mut transaction = pool.begin().await?;
     if !image_refs.is_empty() {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('keel.wiki.image_references'))")
+            .execute(&mut *transaction)
+            .await?;
         let file_refs = image_refs
             .values()
             .map(|file_ref| file_ref.as_str())
@@ -403,10 +411,7 @@ pub async fn import_legacy_wiki_pages_with_images(
             for rule in &document.acl_rules {
                 insert_page_acl_rule(&mut transaction, &document.id, rule).await?;
             }
-            for hash in &document.linked_image_hashes {
-                let file_ref = image_refs
-                    .get(hash)
-                    .expect("prepare_documents checks every image hash");
+            for file_ref in &prepared.image_refs {
                 sqlx::query("INSERT INTO wiki_page_files (page_id, file_ref) VALUES ($1, $2)")
                     .bind(&document.id)
                     .bind(file_ref.as_str())
@@ -432,6 +437,16 @@ pub async fn import_legacy_wiki_pages_with_images(
                 .await?;
                 for rule in &revision.revision.acl_rules {
                     insert_revision_acl_rule(&mut transaction, revision_id, rule).await?;
+                }
+                for file_ref in &revision.image_refs {
+                    sqlx::query(
+                        "INSERT INTO wiki_revision_files (revision_id, file_ref) VALUES ($1, $2)",
+                    )
+                    .bind(revision_id)
+                    .bind(file_ref.as_str())
+                    .execute(&mut *transaction)
+                    .await?;
+                    report.revision_image_links_inserted += 1;
                 }
             }
             report.revisions_inserted += prepared.revisions.len();
@@ -478,10 +493,10 @@ pub async fn import_legacy_wiki_pages_with_images(
             transaction.rollback().await?;
             return Err(LegacyWikiDocumentImportError::Conflict { index: index + 1 });
         }
-        let expected_image_refs = document
-            .linked_image_hashes
+        let expected_image_refs = prepared
+            .image_refs
             .iter()
-            .map(|hash| image_refs[hash].as_str().to_owned())
+            .map(|file_ref| file_ref.as_str().to_owned())
             .collect::<BTreeSet<_>>();
         let existing_image_refs = sqlx::query_scalar::<_, String>(
             "SELECT file_ref FROM wiki_page_files WHERE page_id = $1 ORDER BY file_ref FOR UPDATE",
@@ -549,6 +564,39 @@ pub async fn import_legacy_wiki_pages_with_images(
                 transaction.rollback().await?;
                 return Err(LegacyWikiDocumentImportError::Conflict { index: index + 1 });
             }
+            let expected_revision_image_refs = revision
+                .image_refs
+                .iter()
+                .map(|file_ref| file_ref.as_str().to_owned())
+                .collect::<BTreeSet<_>>();
+            let existing_revision_image_refs = sqlx::query_scalar::<_, String>(
+                "SELECT file_ref FROM wiki_revision_files WHERE revision_id = $1 ORDER BY file_ref FOR UPDATE",
+            )
+            .bind(revision_id)
+            .fetch_all(&mut *transaction)
+            .await?
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+            if !existing_revision_image_refs.is_subset(&expected_revision_image_refs) {
+                transaction.rollback().await?;
+                return Err(LegacyWikiDocumentImportError::Conflict { index: index + 1 });
+            }
+            for file_ref in expected_revision_image_refs.difference(&existing_revision_image_refs) {
+                let inserted = sqlx::query(
+                    "INSERT INTO wiki_revision_files (revision_id, file_ref) VALUES ($1, $2) \
+                     ON CONFLICT (revision_id, file_ref) DO NOTHING",
+                )
+                .bind(revision_id)
+                .bind(file_ref)
+                .execute(&mut *transaction)
+                .await?
+                .rows_affected()
+                    == 1;
+                if inserted {
+                    report.revision_image_links_inserted += 1;
+                }
+            }
+            report.revision_image_links_unchanged += existing_revision_image_refs.len();
         }
         report.revisions_unchanged += prepared.revisions.len();
         report.unchanged += 1;
@@ -777,6 +825,8 @@ fn prepare_documents<'a>(
         }
         let body = rewrite_legacy_wiki_image_references(&document.body, image_refs)
             .map_err(|_| invalid(index, "image references"))?;
+        let page_image_refs =
+            image_file_refs(&body).map_err(|_| invalid(index, "image references"))?;
         if body.len() > 1_000_000 {
             return Err(invalid(index, "body"));
         }
@@ -819,6 +869,8 @@ fn prepare_documents<'a>(
             }
             let body = rewrite_legacy_wiki_image_references(&revision.body, image_refs)
                 .map_err(|_| invalid(index, "revision image references"))?;
+            let revision_image_refs =
+                image_file_refs(&body).map_err(|_| invalid(index, "revision image references"))?;
             if body.len() > 1_000_000 {
                 return Err(invalid(index, "revision content"));
             }
@@ -855,6 +907,7 @@ fn prepare_documents<'a>(
             revisions.push(PreparedRevision {
                 revision,
                 body,
+                image_refs: revision_image_refs,
                 tags,
                 created_at_utc,
             });
@@ -868,6 +921,7 @@ fn prepare_documents<'a>(
         prepared.push(PreparedDocument {
             document,
             body,
+            image_refs: page_image_refs,
             tags,
             revisions,
             created_at_utc,

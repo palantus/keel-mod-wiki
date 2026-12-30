@@ -23,6 +23,7 @@ mod acl;
 mod markdown;
 mod setup;
 mod write;
+pub(crate) use write::image_file_refs;
 
 const MAX_SEARCH_CANDIDATES: i64 = 5_000;
 const MAX_TITLE_LOOKUP_QUERY_BYTES: usize = 8_192;
@@ -104,9 +105,15 @@ async fn get_image(
 
     let page_rows = sqlx::query(
         "SELECT page.id, page.owner_id, page.read_access \
-         FROM wiki_page_files AS image \
-         JOIN wiki_pages AS page ON page.id = image.page_id \
-         WHERE image.file_ref = $1",
+         FROM wiki_pages AS page \
+         WHERE EXISTS ( \
+             SELECT 1 FROM wiki_page_files AS image \
+             WHERE image.page_id = page.id AND image.file_ref = $1 \
+         ) OR EXISTS ( \
+             SELECT 1 FROM wiki_revision_files AS image \
+             JOIN wiki_revisions AS revision ON revision.id = image.revision_id \
+             WHERE revision.page_id = page.id AND image.file_ref = $1 \
+         )",
     )
     .bind(file_ref.as_str())
     .fetch_all(&state.pool)

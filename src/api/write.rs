@@ -64,9 +64,11 @@ mod image_reference_tests {
 const MAX_PAGE_BODY_BYTES: usize = 1_000_000;
 const MAX_IMAGE_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
 const MAX_PAGE_IMAGES: usize = 100;
+const IMAGE_REFERENCE_LOCK_SQL: &str =
+    "SELECT pg_advisory_xact_lock(hashtext('keel.wiki.image_references'))";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ImageReferenceError {
+pub(crate) enum ImageReferenceError {
     TooMany,
 }
 
@@ -201,6 +203,10 @@ async fn link_image_to_page(
     file_ref: &FileRef,
 ) -> Result<(), Response> {
     let mut transaction = state.pool.begin().await.map_err(|_| unavailable())?;
+    sqlx::query(IMAGE_REFERENCE_LOCK_SQL)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|_| unavailable())?;
     let page_exists = sqlx::query("SELECT id FROM wiki_pages WHERE id = $1 FOR UPDATE")
         .bind(id)
         .fetch_optional(&mut *transaction)
@@ -223,6 +229,19 @@ async fn link_image_to_page(
     .map_err(|_| unavailable())?;
     if !can_write {
         return Err(api_error(StatusCode::FORBIDDEN, "Wiki page access denied"));
+    }
+    let active_file: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM files WHERE file_ref = $1 AND deleted_at IS NULL)",
+    )
+    .bind(file_ref.as_str())
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(|_| unavailable())?;
+    if !active_file {
+        return Err(api_error(
+            StatusCode::NOT_FOUND,
+            "Wiki image does not exist",
+        ));
     }
     sqlx::query(
         "INSERT INTO wiki_page_files (page_id, file_ref) VALUES ($1, $2) \
@@ -392,6 +411,16 @@ async fn save_page(
     let submitted_tags = parse_tags(request.tags.as_ref())?;
 
     let mut transaction = state.pool.begin().await.map_err(|_| unavailable())?;
+    sqlx::query(IMAGE_REFERENCE_LOCK_SQL)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|_| unavailable())?;
+    let previous_image_refs: Vec<String> =
+        sqlx::query_scalar("SELECT file_ref FROM wiki_page_files WHERE page_id = $1 FOR UPDATE")
+            .bind(&id)
+            .fetch_all(&mut *transaction)
+            .await
+            .map_err(|_| unavailable())?;
     let current = sqlx::query(
         "SELECT title, body, tags, owner_id, author_id, read_access, write_access \
          FROM wiki_pages WHERE id = $1 FOR UPDATE",
@@ -436,6 +465,12 @@ async fn save_page(
             .fetch_one(&mut *transaction)
             .await
             .map_err(|_| unavailable())?;
+            let old_image_refs = image_file_refs(&old_body).map_err(|_| {
+                api_error(StatusCode::BAD_REQUEST, "Too many Wiki image references")
+            })?;
+            insert_revision_image_refs(&mut transaction, revision_id, &old_image_refs)
+                .await
+                .map_err(|_| unavailable())?;
             copy_page_acl_to_revision(&mut transaction, &id, revision_id)
                 .await
                 .map_err(|_| unavailable())?;
@@ -499,14 +534,23 @@ async fn save_page(
     let acl_owner_id = owner_id.as_deref().unwrap_or(&user.id).to_owned();
     let image_refs = image_file_refs(&body)
         .map_err(|_| api_error(StatusCode::BAD_REQUEST, "Too many Wiki image references"))?;
-    let mut active_image_refs = Vec::with_capacity(image_refs.len());
-    for file_ref in image_refs {
-        match files.get_file_metadata(&file_ref).await {
-            Ok(Some(_)) => active_image_refs.push(file_ref),
-            Ok(None) => {}
-            Err(_) => return Err(unavailable()),
-        }
-    }
+    let image_ref_strings = image_refs
+        .iter()
+        .map(|file_ref| file_ref.as_str().to_owned())
+        .collect::<Vec<_>>();
+    let active_image_refs = sqlx::query_scalar::<_, String>(
+        "SELECT file_ref FROM files WHERE file_ref = ANY($1) AND deleted_at IS NULL",
+    )
+    .bind(&image_ref_strings)
+    .fetch_all(&mut *transaction)
+    .await
+    .map_err(|_| unavailable())?
+    .into_iter()
+    .collect::<std::collections::HashSet<_>>();
+    let active_image_refs = image_refs
+        .into_iter()
+        .filter(|file_ref| active_image_refs.contains(file_ref.as_str()))
+        .collect::<Vec<_>>();
     let result = sqlx::query(
         "INSERT INTO wiki_pages \
          (id, title, body, tags, owner_id, author_id, read_access, write_access, updated_at) \
@@ -568,6 +612,7 @@ async fn save_page(
         .map_err(|_| unavailable())?;
     }
     transaction.commit().await.map_err(|_| unavailable())?;
+    purge_unreferenced_images(&state.pool, &files, &previous_image_refs).await?;
 
     let title = if title.is_empty() {
         id_to_title(&id)
@@ -581,6 +626,67 @@ async fn save_page(
         "body": body,
         "html": html
     })))
+}
+
+async fn insert_revision_image_refs(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    revision_id: i64,
+    file_refs: &[FileRef],
+) -> Result<(), sqlx::Error> {
+    for file_ref in file_refs {
+        sqlx::query(
+            "INSERT INTO wiki_revision_files (revision_id, file_ref) \
+             SELECT $1, file_ref FROM files WHERE file_ref = $2 AND deleted_at IS NULL \
+             ON CONFLICT (revision_id, file_ref) DO NOTHING",
+        )
+        .bind(revision_id)
+        .bind(file_ref.as_str())
+        .execute(&mut **transaction)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn purge_unreferenced_images(
+    pool: &sqlx::PgPool,
+    files: &FilesProvider,
+    candidate_refs: &[String],
+) -> Result<(), Response> {
+    if candidate_refs.is_empty() {
+        return Ok(());
+    }
+    let mut transaction = pool.begin().await.map_err(|_| unavailable())?;
+    sqlx::query(IMAGE_REFERENCE_LOCK_SQL)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|_| unavailable())?;
+    let mut unreferenced = Vec::new();
+    for file_ref in candidate_refs {
+        let deleted_ref = sqlx::query_scalar::<_, String>(
+            "UPDATE files SET deleted_at = COALESCE(deleted_at, now()), updated_at = now() \
+             WHERE file_ref = $1 \
+               AND NOT EXISTS (SELECT 1 FROM wiki_page_files WHERE file_ref = $1) \
+               AND NOT EXISTS (SELECT 1 FROM wiki_revision_files WHERE file_ref = $1) \
+             RETURNING file_ref",
+        )
+        .bind(file_ref)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(|_| unavailable())?;
+        if let Some(deleted_ref) = deleted_ref {
+            unreferenced.push(deleted_ref);
+        }
+    }
+    transaction.commit().await.map_err(|_| unavailable())?;
+    for file_ref in unreferenced {
+        let file_ref = FileRef::parse(&file_ref)
+            .map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "Wiki service unavailable"))?;
+        match files.purge_deleted_file(&file_ref).await {
+            Ok(()) | Err(keel_mod_files::FileContentError::FileNotFound) => {}
+            Err(_) => return Err(unavailable()),
+        }
+    }
+    Ok(())
 }
 
 async fn copy_page_acl_to_revision(
@@ -614,7 +720,7 @@ async fn copy_page_acl_to_revision(
     Ok(())
 }
 
-fn image_file_refs(body: &str) -> Result<Vec<FileRef>, ImageReferenceError> {
+pub(crate) fn image_file_refs(body: &str) -> Result<Vec<FileRef>, ImageReferenceError> {
     let mut refs = Vec::new();
     for image_path_prefix in ["/wiki/image/", "/img/"] {
         let mut search_from = 0;
@@ -700,6 +806,7 @@ fn parse_tags(value: Option<&Value>) -> Result<Option<Vec<String>>, Response> {
 async fn delete_page(
     State(state): State<AppState>,
     Extension(user): Extension<AuthenticatedUser>,
+    Extension(files): Extension<FilesProvider>,
     Path(path_id): Path<String>,
 ) -> Result<Json<bool>, Response> {
     if user.id == "guest" {
@@ -709,12 +816,18 @@ async fn delete_page(
         ));
     }
     let id = normalize_page_id(&path_id);
-    let row = sqlx::query("SELECT 1 FROM wiki_pages WHERE id = $1")
+    let mut transaction = state.pool.begin().await.map_err(|_| unavailable())?;
+    sqlx::query(IMAGE_REFERENCE_LOCK_SQL)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|_| unavailable())?;
+    let row = sqlx::query("SELECT 1 FROM wiki_pages WHERE id = $1 FOR UPDATE")
         .bind(&id)
-        .fetch_optional(&state.pool)
+        .fetch_optional(&mut *transaction)
         .await
         .map_err(|_| unavailable())?;
     let Some(_) = row else {
+        transaction.rollback().await.map_err(|_| unavailable())?;
         return Ok(Json(true));
     };
     let can_write = super::acl::can_access_page(&state.pool, &id, &user, "w", None)
@@ -723,11 +836,23 @@ async fn delete_page(
     if !can_write {
         return Err(api_error(StatusCode::FORBIDDEN, "Wiki page access denied"));
     }
+    let image_refs: Vec<String> = sqlx::query_scalar(
+        "SELECT file_ref FROM wiki_page_files WHERE page_id = $1 \
+         UNION SELECT image.file_ref FROM wiki_revision_files AS image \
+         JOIN wiki_revisions AS revision ON revision.id = image.revision_id \
+         WHERE revision.page_id = $1",
+    )
+    .bind(&id)
+    .fetch_all(&mut *transaction)
+    .await
+    .map_err(|_| unavailable())?;
     sqlx::query("DELETE FROM wiki_pages WHERE id = $1")
-        .bind(id)
-        .execute(&state.pool)
+        .bind(&id)
+        .execute(&mut *transaction)
         .await
         .map_err(|_| unavailable())?;
+    transaction.commit().await.map_err(|_| unavailable())?;
+    purge_unreferenced_images(&state.pool, &files, &image_refs).await?;
     Ok(Json(true))
 }
 
@@ -808,12 +933,18 @@ async fn update_tag(
 async fn clear_revisions(
     State(state): State<AppState>,
     Extension(user): Extension<AuthenticatedUser>,
+    Extension(files): Extension<FilesProvider>,
     Path(path_id): Path<String>,
 ) -> Result<Json<Value>, Response> {
     let id = normalize_page_id(&path_id);
-    let row = sqlx::query("SELECT owner_id, write_access FROM wiki_pages WHERE id = $1")
+    let mut transaction = state.pool.begin().await.map_err(|_| unavailable())?;
+    sqlx::query(IMAGE_REFERENCE_LOCK_SQL)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|_| unavailable())?;
+    let row = sqlx::query("SELECT owner_id, write_access FROM wiki_pages WHERE id = $1 FOR UPDATE")
         .bind(&id)
-        .fetch_optional(&state.pool)
+        .fetch_optional(&mut *transaction)
         .await
         .map_err(|_| unavailable())?;
     let Some(row) = row else {
@@ -836,10 +967,21 @@ async fn clear_revisions(
             "Only the page owner can clear revisions",
         ));
     }
+    let image_refs: Vec<String> = sqlx::query_scalar(
+        "SELECT image.file_ref FROM wiki_revision_files AS image \
+         JOIN wiki_revisions AS revision ON revision.id = image.revision_id \
+         WHERE revision.page_id = $1",
+    )
+    .bind(&id)
+    .fetch_all(&mut *transaction)
+    .await
+    .map_err(|_| unavailable())?;
     sqlx::query("DELETE FROM wiki_revisions WHERE page_id = $1")
-        .bind(id)
-        .execute(&state.pool)
+        .bind(&id)
+        .execute(&mut *transaction)
         .await
         .map_err(|_| unavailable())?;
+    transaction.commit().await.map_err(|_| unavailable())?;
+    purge_unreferenced_images(&state.pool, &files, &image_refs).await?;
     Ok(Json(json!({"success": true})))
 }

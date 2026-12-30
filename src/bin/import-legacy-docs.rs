@@ -94,7 +94,7 @@ async fn import_source(source: &str) -> Result<(), Box<dyn Error>> {
         println!("source_file={} records={}", file.file_name, file.records);
     }
     println!(
-        "legacy Wiki import: candidates={} imported={} unchanged={} revisions_imported={} revisions_unchanged={} images_imported={} images_unchanged={} image_payload_bytes_verified={} page_image_links_imported={} page_image_links_unchanged={} empty_wikisetup_noop={} empty_mywikisetup_noop={}",
+        "legacy Wiki import: candidates={} imported={} unchanged={} revisions_imported={} revisions_unchanged={} images_imported={} images_unchanged={} image_payload_bytes_verified={} page_image_links_imported={} page_image_links_unchanged={} revision_image_links_imported={} revision_image_links_unchanged={} empty_wikisetup_noop={} empty_mywikisetup_noop={}",
         candidate_records,
         report.inserted,
         report.unchanged,
@@ -105,6 +105,8 @@ async fn import_source(source: &str) -> Result<(), Box<dyn Error>> {
         image_import.payload_bytes_verified,
         report.image_links_inserted,
         report.image_links_unchanged,
+        report.revision_image_links_inserted,
+        report.revision_image_links_unchanged,
         setup_noops.global_setup_records,
         setup_noops.user_setup_records
     );

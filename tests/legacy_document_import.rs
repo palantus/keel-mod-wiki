@@ -8,9 +8,10 @@ use bson::Bson;
 use keel_core::{
     LegacyEntityStorageRelation, LegacyEntityStorageSnapshot, run_migrations_with_modules,
 };
+use keel_mod_files::FilesProvider;
 use keel_mod_wiki::{
     LegacyWikiDocumentImportError, extract_legacy_wiki_pages, import_legacy_wiki_pages,
-    module_definition,
+    import_legacy_wiki_pages_with_images, module_definition,
 };
 use sqlx::{Row, postgres::PgPoolOptions};
 
@@ -538,5 +539,176 @@ async fn missing_user_check_is_atomic_with_document_insert() {
             .await
             .unwrap();
     assert!(!page_exists, "missing user must prevent the page insert");
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; set TEST_DATABASE_URL and run with --ignored"]
+async fn imports_revision_images_only_to_their_revision_relations() {
+    let database_url = env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL must be set");
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&database_url)
+        .await
+        .expect("test database must be available");
+    let modules = [keel_mod_files::module_definition(), module_definition()];
+    run_migrations_with_modules(&pool, &modules, &["files".to_owned(), "wiki".to_owned()])
+        .await
+        .expect("Core and Wiki migrations");
+
+    let suffix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock is after the Unix epoch")
+        .as_nanos();
+    let page_id = format!("legacy-revision-image-{suffix}");
+    let owner_id = format!("legacy-revision-image-owner-{suffix}");
+    let author_id = format!("legacy-revision-image-author-{suffix}");
+    sqlx::query("INSERT INTO users (id, name) VALUES ($1, $1), ($2, $2)")
+        .bind(&owner_id)
+        .bind(&author_id)
+        .execute(&pool)
+        .await
+        .expect("create imported page users");
+
+    let legacy_hash = "legacyrevisionimage";
+    let files = FilesProvider::with_pool(pool.clone());
+    let file_ref = files
+        .create_file_metadata(&owner_id, "revision.png", "image/png")
+        .await
+        .expect("create target Files metadata");
+    let mut snapshot = synthetic_snapshot(&page_id, &owner_id, &author_id);
+    add_revision(&mut snapshot, &page_id);
+    let mut documents = extract_legacy_wiki_pages(&snapshot).expect("extract synthetic Wiki page");
+    documents[0].revisions[0].body = format!("![historical](/img/{legacy_hash})");
+    documents[0].linked_image_hashes = vec![legacy_hash.to_owned()];
+    let image_refs = BTreeMap::from([(legacy_hash.to_owned(), file_ref.clone())]);
+
+    let imported = import_legacy_wiki_pages_with_images(&pool, &documents, &image_refs)
+        .await
+        .expect("import revision and its image reference");
+    assert_eq!(imported.image_links_inserted, 0);
+    assert_eq!(imported.revision_image_links_inserted, 1);
+
+    let page_link_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM wiki_page_files WHERE page_id = $1")
+            .bind(&page_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read current-page image relations");
+    let revision_link_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM wiki_revision_files AS image \
+         JOIN wiki_revisions AS revision ON revision.id = image.revision_id \
+         WHERE revision.page_id = $1 AND image.file_ref = $2",
+    )
+    .bind(&page_id)
+    .bind(file_ref.as_str())
+    .fetch_one(&pool)
+    .await
+    .expect("read revision image relations");
+    assert_eq!(
+        page_link_count, 0,
+        "historical images are not current-page links"
+    );
+    assert_eq!(
+        revision_link_count, 1,
+        "historical image is linked to its revision"
+    );
+
+    let rerun = import_legacy_wiki_pages_with_images(&pool, &documents, &image_refs)
+        .await
+        .expect("exact rerun preserves revision image relation");
+    assert_eq!(rerun.revision_image_links_inserted, 0);
+    assert_eq!(rerun.revision_image_links_unchanged, 1);
+    let rerun_link_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM wiki_revision_files AS image \
+         JOIN wiki_revisions AS revision ON revision.id = image.revision_id \
+         WHERE revision.page_id = $1 AND image.file_ref = $2",
+    )
+    .bind(&page_id)
+    .bind(file_ref.as_str())
+    .fetch_one(&pool)
+    .await
+    .expect("read revision image relations after rerun");
+    assert_eq!(
+        rerun_link_count, 1,
+        "rerun does not duplicate image relations"
+    );
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; set TEST_DATABASE_URL and run with --ignored"]
+async fn revision_image_migration_backfills_existing_revision_bodies() {
+    let database_url = env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL must be set");
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&database_url)
+        .await
+        .expect("test database must be available");
+    let modules = [keel_mod_files::module_definition(), module_definition()];
+    run_migrations_with_modules(&pool, &modules, &["files".to_owned(), "wiki".to_owned()])
+        .await
+        .expect("Core and Wiki migrations");
+
+    let suffix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock is after the Unix epoch")
+        .as_nanos();
+    let page_id = format!("revision-image-migration-{suffix}");
+    let owner_id = format!("revision-image-migration-owner-{suffix}");
+    let author_id = format!("revision-image-migration-author-{suffix}");
+    sqlx::query("INSERT INTO users (id, name) VALUES ($1, $1), ($2, $2)")
+        .bind(&owner_id)
+        .bind(&author_id)
+        .execute(&pool)
+        .await
+        .expect("create revision users");
+    let file_ref = FilesProvider::with_pool(pool.clone())
+        .create_file_metadata(&owner_id, "revision.png", "image/png")
+        .await
+        .expect("create referenced Files metadata");
+    sqlx::query("INSERT INTO wiki_pages (id, owner_id, author_id) VALUES ($1, $2, $3)")
+        .bind(&page_id)
+        .bind(&owner_id)
+        .bind(&author_id)
+        .execute(&pool)
+        .await
+        .expect("create page");
+    sqlx::query(
+        "INSERT INTO wiki_revisions (page_id, title, body, read_access, write_access, author_id) \
+         VALUES ($1, 'Historical image', $2, 'private', 'private', $3)",
+    )
+    .bind(&page_id)
+    .bind(format!("![historical](/img/{})", file_ref.as_str()))
+    .bind(&author_id)
+    .execute(&pool)
+    .await
+    .expect("create pre-migration revision body");
+
+    sqlx::query("DROP TABLE wiki_revision_files")
+        .execute(&pool)
+        .await
+        .expect("restore pre-migration revision schema");
+    sqlx::raw_sql(include_str!("../migrations/0005_revision_files.sql"))
+        .execute(&pool)
+        .await
+        .expect("apply revision-image migration and backfill");
+
+    let backfilled: bool = sqlx::query_scalar(
+        "SELECT EXISTS( \
+            SELECT 1 FROM wiki_revision_files AS image \
+            JOIN wiki_revisions AS revision ON revision.id = image.revision_id \
+            WHERE revision.page_id = $1 AND image.file_ref = $2 \
+        )",
+    )
+    .bind(&page_id)
+    .bind(file_ref.as_str())
+    .fetch_one(&pool)
+    .await
+    .expect("read backfilled revision relation");
+    assert!(
+        backfilled,
+        "migration preserves image references in old revisions"
+    );
     pool.close().await;
 }

@@ -21,6 +21,28 @@ use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
 const IMPORT_SECRET: &str = "synthetic-test-secret-over-32-bytes";
 const MAX_RECORD_LENGTH: usize = 8 * 1024 * 1024;
 
+fn legacy_image_hashes(body: &str) -> BTreeSet<String> {
+    let mut hashes = BTreeSet::new();
+    let mut search_from = 0;
+    while let Some(marker) = body[search_from..].find("](") {
+        let url_start = search_from + marker + 2;
+        let url_end = body[url_start..]
+            .find([')', ' ', '\t', '\r', '\n'])
+            .map(|offset| url_start + offset)
+            .unwrap_or(body.len());
+        let url = &body[url_start..url_end];
+        if let Some(path) = url.strip_prefix("/img/") {
+            let hash_len = path.bytes().take_while(u8::is_ascii_alphanumeric).count();
+            let suffix = &path[hash_len..];
+            if hash_len > 0 && (suffix.is_empty() || suffix.starts_with(['?', '#'])) {
+                hashes.insert(path[..hash_len].to_owned());
+            }
+        }
+        search_from = url_end.saturating_add(1).min(body.len());
+    }
+    hashes
+}
+
 struct TestBlobDirectory(PathBuf);
 
 impl TestBlobDirectory {
@@ -168,9 +190,14 @@ async fn imports_simple_wiki_pages_from_both_supplied_entity_storage_copies() {
         validate_legacy_wiki_pages_with_images(&documents, &image_import.file_refs)
             .unwrap_or_else(|error| panic!("{name} Wiki validation failed: {error}"));
 
-        let expected_image_links = documents
+        let expected_page_image_links = documents
             .iter()
-            .map(|document| document.linked_image_hashes.len())
+            .map(|document| legacy_image_hashes(&document.body).len())
+            .sum::<usize>();
+        let expected_revision_image_links = documents
+            .iter()
+            .flat_map(|document| document.revisions.iter())
+            .map(|revision| legacy_image_hashes(&revision.body).len())
             .sum::<usize>();
         let first =
             import_legacy_wiki_pages_with_images(&pool, &documents, &image_import.file_refs)
@@ -183,8 +210,13 @@ async fn imports_simple_wiki_pages_from_both_supplied_entity_storage_copies() {
             "{name} inserted revision count"
         );
         assert_eq!(first.revisions_unchanged, 0, "{name} unchanged revisions");
-        assert_eq!(first.image_links_inserted, expected_image_links);
+        assert_eq!(first.image_links_inserted, expected_page_image_links);
         assert_eq!(first.image_links_unchanged, 0);
+        assert_eq!(
+            first.revision_image_links_inserted,
+            expected_revision_image_links
+        );
+        assert_eq!(first.revision_image_links_unchanged, 0);
         let second_image_import = import_legacy_wiki_image_files(
             &pool,
             &format!("fixture-{name}"),
@@ -196,7 +228,7 @@ async fn imports_simple_wiki_pages_from_both_supplied_entity_storage_copies() {
         .unwrap_or_else(|error| panic!("{name} Wiki image rerun failed: {error}"));
         assert_eq!(second_image_import.files_inserted, 0);
         assert_eq!(second_image_import.files_unchanged, expected_images);
-        if expected_image_links > 0 {
+        if expected_page_image_links > 0 {
             sqlx::query("DELETE FROM wiki_page_files")
                 .execute(&pool)
                 .await
@@ -216,14 +248,24 @@ async fn imports_simple_wiki_pages_from_both_supplied_entity_storage_copies() {
             second.revisions_unchanged, expected_revisions,
             "{name} rerun unchanged revisions"
         );
-        assert_eq!(second.image_links_inserted, expected_image_links);
+        assert_eq!(second.image_links_inserted, expected_page_image_links);
         assert_eq!(second.image_links_unchanged, 0);
+        assert_eq!(second.revision_image_links_inserted, 0);
+        assert_eq!(
+            second.revision_image_links_unchanged,
+            expected_revision_image_links
+        );
         let third =
             import_legacy_wiki_pages_with_images(&pool, &documents, &second_image_import.file_refs)
                 .await
                 .unwrap_or_else(|error| panic!("{name} reconciled Wiki rerun failed: {error}"));
         assert_eq!(third.image_links_inserted, 0);
-        assert_eq!(third.image_links_unchanged, expected_image_links);
+        assert_eq!(third.image_links_unchanged, expected_page_image_links);
+        assert_eq!(third.revision_image_links_inserted, 0);
+        assert_eq!(
+            third.revision_image_links_unchanged,
+            expected_revision_image_links
+        );
 
         let page_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wiki_pages")
             .fetch_one(&pool)
@@ -238,8 +280,17 @@ async fn imports_simple_wiki_pages_from_both_supplied_entity_storage_copies() {
             .await
             .unwrap();
         assert_eq!(
-            image_link_count, expected_image_links as i64,
+            image_link_count, expected_page_image_links as i64,
             "{name} persisted page-image links"
+        );
+        let revision_image_link_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM wiki_revision_files")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            revision_image_link_count, expected_revision_image_links as i64,
+            "{name} persisted revision-image links"
         );
         let legacy_page_image_urls: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM wiki_pages WHERE body LIKE '%/img/%'")
