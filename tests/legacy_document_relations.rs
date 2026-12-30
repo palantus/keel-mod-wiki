@@ -567,3 +567,96 @@ fn rejects_wiki_pages_with_multiple_owner_relations() {
     assert!(error.contains("storage ID 1"));
     assert!(error.contains("owner"));
 }
+
+#[test]
+fn imports_mixed_passec_wiki_revision_while_ignoring_passec_properties() {
+    let mut snapshot = document_snapshot();
+    snapshot.tags.insert(
+        30,
+        BTreeSet::from([
+            "passec-entry".to_owned(),
+            "wiki".to_owned(),
+            "revision".to_owned(),
+        ]),
+    );
+    snapshot.properties.insert(
+        30,
+        BTreeMap::from([
+            (
+                "content".to_owned(),
+                Bson::String("opaque event payload".to_owned()),
+            ),
+            (
+                "created".to_owned(),
+                Bson::String("2024-01-03T00:00:00.000".to_owned()),
+            ),
+            ("id".to_owned(), Bson::String("private-doc".to_owned())),
+            (
+                "modified".to_owned(),
+                Bson::String("2024-01-04T00:00:00.000".to_owned()),
+            ),
+        ]),
+    );
+    snapshot.relations.insert(LegacyEntityStorageRelation {
+        source_id: 1,
+        target_id: 30,
+        relation: "revision".to_owned(),
+    });
+    snapshot.relations.insert(LegacyEntityStorageRelation {
+        source_id: 30,
+        target_id: 10,
+        relation: "owner".to_owned(),
+    });
+
+    let pages = extract_legacy_wiki_pages(&snapshot)
+        .expect("a mixed revision should be projected into Wiki without PassSec fields");
+
+    assert_eq!(pages.len(), 1);
+    assert_eq!(pages[0].revisions.len(), 1);
+    assert_eq!(pages[0].revisions[0].title, "private-doc");
+    assert_eq!(pages[0].revisions[0].body, "");
+    assert_eq!(pages[0].revisions[0].author_id, "owner-id");
+}
+
+#[test]
+fn rejects_unknown_property_on_mixed_passec_wiki_revision() {
+    let mut snapshot = document_snapshot();
+    snapshot.tags.insert(
+        30,
+        BTreeSet::from([
+            "passec-entry".to_owned(),
+            "wiki".to_owned(),
+            "revision".to_owned(),
+        ]),
+    );
+    snapshot.properties.insert(
+        30,
+        BTreeMap::from([
+            (
+                "created".to_owned(),
+                Bson::String("2024-01-03T00:00:00.000".to_owned()),
+            ),
+            ("id".to_owned(), Bson::String("private-doc".to_owned())),
+            (
+                "unrelated".to_owned(),
+                Bson::String("unsupported".to_owned()),
+            ),
+        ]),
+    );
+    snapshot.relations.insert(LegacyEntityStorageRelation {
+        source_id: 1,
+        target_id: 30,
+        relation: "revision".to_owned(),
+    });
+    snapshot.relations.insert(LegacyEntityStorageRelation {
+        source_id: 30,
+        target_id: 10,
+        relation: "owner".to_owned(),
+    });
+
+    let error = extract_legacy_wiki_pages(&snapshot)
+        .expect_err("only the known PassSec properties may be ignored");
+
+    assert!(error.contains("storage ID 30"));
+    assert!(error.contains("unrelated"));
+}

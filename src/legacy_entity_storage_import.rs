@@ -582,10 +582,18 @@ fn extract_legacy_wiki_revision(
         .properties
         .get(&revision_storage_id)
         .ok_or_else(|| invalid(revision_storage_id, "properties"))?;
-    if let Some(property) = properties
-        .keys()
-        .find(|property| !ALLOWED_PROPERTIES.contains(&property.as_str()))
-    {
+    let tags = snapshot
+        .tags
+        .get(&revision_storage_id)
+        .ok_or_else(|| invalid(revision_storage_id, "tag"))?;
+    if !tags.contains("wiki") || !tags.contains("revision") {
+        return Err(invalid(revision_storage_id, "tag"));
+    }
+    let is_mixed_passec_revision = tags.contains("passec-entry");
+    if let Some(property) = properties.keys().find(|property| {
+        !ALLOWED_PROPERTIES.contains(&property.as_str())
+            && !(is_mixed_passec_revision && matches!(property.as_str(), "content" | "timestamp"))
+    }) {
         return Err(invalid(revision_storage_id, property));
     }
     if properties
@@ -594,16 +602,14 @@ fn extract_legacy_wiki_revision(
     {
         return Err(invalid(revision_storage_id, "html"));
     }
-    let tags = snapshot
-        .tags
-        .get(&revision_storage_id)
-        .ok_or_else(|| invalid(revision_storage_id, "tag"))?;
-    if !tags.contains("wiki") || !tags.contains("revision") {
-        return Err(invalid(revision_storage_id, "tag"));
-    }
     let mut user_tags = Vec::new();
     for tag in tags {
-        if tag == "wiki" || tag == "revision" || tag == "legacy" || tag == "user-" {
+        if tag == "wiki"
+            || tag == "revision"
+            || tag == "legacy"
+            || tag == "user-"
+            || (is_mixed_passec_revision && tag == "passec-entry")
+        {
             continue;
         }
         let Some(tag) = tag.strip_prefix("user-") else {
@@ -636,6 +642,17 @@ fn extract_legacy_wiki_revision(
                         .get(&relation.source_id)
                         .is_some_and(|tags| tags.contains("wiki") && tags.contains("revision"))
                     && has_matching_page_parent(snapshot, relation.source_id, page_id))
+                && !(is_mixed_passec_revision
+                    && relation.relation == "entry"
+                    && snapshot
+                        .tags
+                        .get(&relation.source_id)
+                        .is_some_and(|tags| tags.contains("passec-bucket")))
+                && !(is_mixed_passec_revision
+                    && relation.relation == "log"
+                    && snapshot.tags.get(&relation.source_id).is_some_and(|tags| {
+                        tags.contains("backupjob") || tags.contains("passec-entry")
+                    }))
         })
     {
         return Err(invalid(revision_storage_id, "relation"));
