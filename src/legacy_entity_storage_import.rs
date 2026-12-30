@@ -735,7 +735,20 @@ fn extract_legacy_wiki_revision(
         Some(_) => return Err(invalid(revision_storage_id, "modified")),
         None => created,
     };
-    let owner_id = related_user_id(snapshot, revision_storage_id, "owner")?;
+    let has_owner_relation = snapshot
+        .relations
+        .iter()
+        .any(|relation| relation.source_id == revision_storage_id && relation.relation == "owner");
+    let owner_id =
+        if has_owner_relation {
+            related_user_id(snapshot, revision_storage_id, "owner")?
+        } else if snapshot.relations.iter().any(|relation| {
+            relation.source_id == revision_storage_id && relation.relation == "author"
+        }) {
+            related_user_id(snapshot, revision_storage_id, "author")?
+        } else {
+            return Err(invalid(revision_storage_id, "owner"));
+        };
     let author_id =
         related_user_id_or_default(snapshot, revision_storage_id, "author", Some(&owner_id))?;
     user_tags.sort();

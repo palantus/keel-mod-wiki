@@ -350,6 +350,50 @@ fn rejects_revision_without_owner_even_when_author_is_missing() {
 }
 
 #[test]
+fn uses_revision_author_as_owner_when_owner_relation_is_missing() {
+    let mut snapshot = document_snapshot();
+    snapshot.tags.insert(
+        30,
+        BTreeSet::from(["wiki".to_owned(), "revision".to_owned()]),
+    );
+    snapshot.properties.insert(
+        30,
+        BTreeMap::from([
+            (
+                "acl".to_owned(),
+                Bson::String("r:private;w:private".to_owned()),
+            ),
+            (
+                "created".to_owned(),
+                Bson::String("2024-01-01T00:00:00.000".to_owned()),
+            ),
+            ("id".to_owned(), Bson::String("private-doc".to_owned())),
+            (
+                "modified".to_owned(),
+                Bson::String("2024-01-02T00:00:00.000".to_owned()),
+            ),
+        ]),
+    );
+    snapshot.relations.insert(LegacyEntityStorageRelation {
+        source_id: 1,
+        target_id: 30,
+        relation: "revision".to_owned(),
+    });
+    snapshot.relations.insert(LegacyEntityStorageRelation {
+        source_id: 30,
+        target_id: 11,
+        relation: "author".to_owned(),
+    });
+
+    let pages = extract_legacy_wiki_pages(&snapshot)
+        .expect("a valid revision author should supply its missing owner");
+
+    assert_eq!(pages.len(), 1);
+    assert_eq!(pages[0].revisions.len(), 1);
+    assert_eq!(pages[0].revisions[0].author_id, "author-id");
+}
+
+#[test]
 fn extracts_page_image_relations_as_legacy_image_hashes() {
     let mut snapshot = document_snapshot();
     snapshot
