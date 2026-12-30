@@ -787,6 +787,6 @@ fn string_property<'a>(
         .ok_or_else(|| invalid(storage_id, property))
 }
 
-fn invalid(_storage_id: u64, field: &str) -> String {
-    format!("legacy Wiki page has invalid {field}")
+fn invalid(storage_id: u64, field: &str) -> String {
+    format!("legacy Wiki page storage ID {storage_id} has invalid {field}")
 }

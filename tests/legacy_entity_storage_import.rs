@@ -285,7 +285,7 @@ fn extracts_user_and_inherited_acl_rules_with_their_exact_targets() {
 }
 
 #[test]
-fn extraction_error_diagnostics_redact_source_identifiers_and_values() {
+fn extraction_error_diagnostics_include_storage_id_and_redact_source_values() {
     let storage_id = 987_654_321;
     let mut snapshot = LegacyEntityStorageSnapshot::default();
     snapshot
@@ -297,6 +297,10 @@ fn extraction_error_diagnostics_redact_source_identifiers_and_values() {
             (
                 "acl".to_owned(),
                 Bson::String("r:users:source-acl-target-marker".to_owned()),
+            ),
+            (
+                "access".to_owned(),
+                Bson::String("source-access-marker".to_owned()),
             ),
             (
                 "created".to_owned(),
@@ -313,9 +317,11 @@ fn extraction_error_diagnostics_redact_source_identifiers_and_values() {
         ]),
     );
     let error = extract_legacy_wiki_pages(&snapshot).unwrap_err();
+    assert!(error.contains("987654321"));
+    assert!(error.contains("invalid access"));
     for source_value in [
-        "987654321",
         "source-acl-target-marker",
+        "source-access-marker",
         "source-time-marker",
         "source-page-id-marker",
         "source-title-marker",
