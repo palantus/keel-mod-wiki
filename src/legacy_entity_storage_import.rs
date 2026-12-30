@@ -370,6 +370,9 @@ pub fn extract_legacy_wiki_pages(
         {
             return Err(invalid(*storage_id, "image"));
         }
+        let owner_id = page_owner_id(snapshot, *storage_id)?;
+        let author_id =
+            related_user_id_or_default(snapshot, *storage_id, "author", Some(&owner_id))?;
         documents.push(LegacyWikiDocumentSnapshot {
             id: id.to_owned(),
             title: title_property_or_id(snapshot, *storage_id, id)?,
@@ -378,8 +381,8 @@ pub fn extract_legacy_wiki_pages(
             linked_image_hashes: linked_image_hashes.into_iter().collect(),
             linked_image_storage_ids: linked_image_storage_ids.into_iter().collect(),
             revisions,
-            owner_id: page_owner_id(snapshot, *storage_id)?,
-            author_id: related_user_id(snapshot, *storage_id, "author")?,
+            owner_id,
+            author_id,
             acl_rules,
             read_access: read_access.to_owned(),
             write_access: write_access.to_owned(),
@@ -695,8 +698,9 @@ fn extract_legacy_wiki_revision(
         Some(_) => return Err(invalid(revision_storage_id, "modified")),
         None => created,
     };
-    let _ = related_user_id(snapshot, revision_storage_id, "owner")?;
-    let author_id = related_user_id(snapshot, revision_storage_id, "author")?;
+    let owner_id = related_user_id(snapshot, revision_storage_id, "owner")?;
+    let author_id =
+        related_user_id_or_default(snapshot, revision_storage_id, "author", Some(&owner_id))?;
     user_tags.sort();
     Ok((
         LegacyWikiRevisionSnapshot {
@@ -824,17 +828,30 @@ fn related_user_id(
     source_id: u64,
     relation_name: &str,
 ) -> Result<String, String> {
+    related_user_id_or_default(snapshot, source_id, relation_name, None)
+}
+
+fn related_user_id_or_default(
+    snapshot: &LegacyEntityStorageSnapshot,
+    source_id: u64,
+    relation_name: &str,
+    default_id: Option<&str>,
+) -> Result<String, String> {
     let target_ids = snapshot
         .relations
         .iter()
         .filter(|relation| relation.source_id == source_id && relation.relation == relation_name)
         .map(|relation| relation.target_id)
         .collect::<Vec<_>>();
-    if target_ids.len() != 1 {
-        return Err(invalid(source_id, relation_name));
-    }
-
-    let target_id = target_ids[0];
+    let target_id = match target_ids.as_slice() {
+        [] => {
+            return default_id
+                .map(str::to_owned)
+                .ok_or_else(|| invalid(source_id, relation_name));
+        }
+        [target_id] => *target_id,
+        _ => return Err(invalid(source_id, relation_name)),
+    };
     if !snapshot
         .tags
         .get(&target_id)

@@ -70,7 +70,7 @@ fn rejects_unmapped_relations_pointing_to_a_user_document() {
 }
 
 #[test]
-fn extracts_page_revisions_as_history_instead_of_duplicate_pages() {
+fn extracts_page_revisions_as_history_and_defaults_missing_authors() {
     let mut snapshot = document_snapshot();
     snapshot.tags.insert(
         30,
@@ -123,6 +123,10 @@ fn extracts_page_revisions_as_history_instead_of_duplicate_pages() {
     snapshot
         .properties
         .insert(31, snapshot.properties.get(&30).unwrap().clone());
+    snapshot.properties.get_mut(&31).unwrap().insert(
+        "modified".to_owned(),
+        Bson::String("2024-01-03T00:00:00.000".to_owned()),
+    );
     snapshot.relations.insert(LegacyEntityStorageRelation {
         source_id: 1,
         target_id: 31,
@@ -143,12 +147,26 @@ fn extracts_page_revisions_as_history_instead_of_duplicate_pages() {
         target_id: 11,
         relation: "author".to_owned(),
     });
+    snapshot
+        .relations
+        .retain(|relation| !(relation.source_id == 31 && relation.relation == "author"));
 
     let documents = extract_legacy_wiki_pages(&snapshot)
         .expect("revision-to-revision links should not block importing page revisions");
     assert_eq!(documents.len(), 1);
     assert_eq!(documents[0].id, "private-doc");
+    assert_eq!(documents[0].author_id, "author-id");
     assert_eq!(documents[0].revisions.len(), 2);
+    assert_eq!(
+        documents[0].revisions[0].modified,
+        "2024-01-02T00:00:00.000"
+    );
+    assert_eq!(documents[0].revisions[0].author_id, "author-id");
+    assert_eq!(
+        documents[0].revisions[1].modified,
+        "2024-01-03T00:00:00.000"
+    );
+    assert_eq!(documents[0].revisions[1].author_id, "owner-id");
     assert_eq!(documents[0].revisions[0].title, "private-doc");
     assert!(
         documents[0]
@@ -214,6 +232,43 @@ fn rejects_revision_links_from_non_revision_sources() {
         .expect_err("only the exact page-parent revision edge is supported");
     assert!(error.contains("storage ID 30"));
     assert!(error.contains("relation"));
+}
+
+#[test]
+fn rejects_revision_without_owner_even_when_author_is_missing() {
+    let mut snapshot = document_snapshot();
+    snapshot.tags.insert(
+        30,
+        BTreeSet::from(["wiki".to_owned(), "revision".to_owned()]),
+    );
+    snapshot.properties.insert(
+        30,
+        BTreeMap::from([
+            (
+                "acl".to_owned(),
+                Bson::String("r:private;w:private".to_owned()),
+            ),
+            (
+                "created".to_owned(),
+                Bson::String("2024-01-01T00:00:00.000".to_owned()),
+            ),
+            ("id".to_owned(), Bson::String("private-doc".to_owned())),
+            (
+                "modified".to_owned(),
+                Bson::String("2024-01-02T00:00:00.000".to_owned()),
+            ),
+        ]),
+    );
+    snapshot.relations.insert(LegacyEntityStorageRelation {
+        source_id: 1,
+        target_id: 30,
+        relation: "revision".to_owned(),
+    });
+
+    let error = extract_legacy_wiki_pages(&snapshot)
+        .expect_err("revision author fallback still requires a valid revision owner");
+    assert!(error.contains("storage ID 30"));
+    assert!(error.contains("owner"));
 }
 
 #[test]
@@ -388,16 +443,114 @@ fn imports_wiki_page_with_missing_title_as_its_id() {
 }
 
 #[test]
-fn imports_ownerless_wiki_pages_with_admin_as_owner() {
+fn imports_ownerless_wiki_pages_with_admin_as_owner_and_author() {
+    let mut snapshot = document_snapshot();
+    snapshot.relations.retain(|relation| {
+        !(relation.source_id == 1
+            && (relation.relation == "owner" || relation.relation == "author"))
+    });
+
+    let pages = extract_legacy_wiki_pages(&snapshot)
+        .expect("an ownerless Wiki page with no author should default both to admin");
+    assert_eq!(pages.len(), 1);
+    assert_eq!(pages[0].owner_id, "admin");
+    assert_eq!(pages[0].author_id, "admin");
+}
+
+#[test]
+fn imports_wiki_page_with_missing_author_as_its_owner() {
     let mut snapshot = document_snapshot();
     snapshot
         .relations
-        .retain(|relation| !(relation.source_id == 1 && relation.relation == "owner"));
+        .retain(|relation| !(relation.source_id == 1 && relation.relation == "author"));
 
     let pages = extract_legacy_wiki_pages(&snapshot)
-        .expect("an ownerless Wiki page should default to the admin owner");
+        .expect("a missing Wiki page author should default to its owner");
     assert_eq!(pages.len(), 1);
-    assert_eq!(pages[0].owner_id, "admin");
+    assert_eq!(pages[0].owner_id, "owner-id");
+    assert_eq!(pages[0].author_id, "owner-id");
+}
+
+#[test]
+fn rejects_invalid_page_author_instead_of_defaulting_to_owner() {
+    let mut snapshot = document_snapshot();
+    snapshot
+        .tags
+        .get_mut(&11)
+        .expect("author tags exist")
+        .remove("user");
+
+    let error = extract_legacy_wiki_pages(&snapshot)
+        .expect_err("a present invalid author relation must not use the owner fallback");
+    assert!(error.contains("storage ID 1"));
+    assert!(error.contains("author"));
+}
+
+#[test]
+fn rejects_multiple_page_author_relations_instead_of_defaulting_to_owner() {
+    let mut snapshot = document_snapshot();
+    snapshot.relations.insert(LegacyEntityStorageRelation {
+        source_id: 1,
+        target_id: 10,
+        relation: "author".to_owned(),
+    });
+
+    let error = extract_legacy_wiki_pages(&snapshot)
+        .expect_err("multiple page authors must not use the owner fallback");
+    assert!(error.contains("storage ID 1"));
+    assert!(error.contains("author"));
+}
+
+#[test]
+fn rejects_invalid_revision_author_instead_of_defaulting_to_owner() {
+    let mut snapshot = document_snapshot();
+    snapshot.tags.insert(
+        30,
+        BTreeSet::from(["wiki".to_owned(), "revision".to_owned()]),
+    );
+    snapshot.properties.insert(
+        30,
+        BTreeMap::from([
+            (
+                "acl".to_owned(),
+                Bson::String("r:private;w:private".to_owned()),
+            ),
+            (
+                "created".to_owned(),
+                Bson::String("2024-01-01T00:00:00.000".to_owned()),
+            ),
+            ("id".to_owned(), Bson::String("private-doc".to_owned())),
+            (
+                "modified".to_owned(),
+                Bson::String("2024-01-02T00:00:00.000".to_owned()),
+            ),
+        ]),
+    );
+    snapshot.relations.insert(LegacyEntityStorageRelation {
+        source_id: 1,
+        target_id: 30,
+        relation: "revision".to_owned(),
+    });
+    snapshot.relations.insert(LegacyEntityStorageRelation {
+        source_id: 30,
+        target_id: 10,
+        relation: "owner".to_owned(),
+    });
+    snapshot.relations.insert(LegacyEntityStorageRelation {
+        source_id: 30,
+        target_id: 11,
+        relation: "author".to_owned(),
+    });
+    snapshot
+        .tags
+        .get_mut(&11)
+        .expect("author tags exist")
+        .remove("user");
+
+    let error = extract_legacy_wiki_pages(&snapshot)
+        .expect_err("a present invalid revision author must not use the owner fallback");
+    assert!(error.contains("storage ID 30"));
+    assert!(error.contains("author"));
 }
 
 #[test]
