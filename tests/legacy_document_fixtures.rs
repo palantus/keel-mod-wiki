@@ -153,6 +153,7 @@ async fn imports_simple_wiki_pages_from_both_supplied_entity_storage_copies() {
                 global_setup_records: 1,
                 user_setup_records: 0,
                 ignored_enable_public_pages_properties: 0,
+                ignored_access_properties: 0,
             },
             "{name} response-equivalent setup no-ops"
         );

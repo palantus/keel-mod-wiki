@@ -107,15 +107,17 @@ pub struct LegacyWikiSetupNoopReport {
     pub global_setup_records: usize,
     pub user_setup_records: usize,
     pub ignored_enable_public_pages_properties: usize,
+    pub ignored_access_properties: usize,
 }
 
 /// Count only Wiki setup records whose state has no API-visible payload.
 ///
 /// The legacy setup models serialize to empty objects and ignore PATCH bodies.
 /// The unused `enablePublicPages` property is ignored and counted on global
-/// and per-user setup records; other persisted properties remain unsupported.
-/// Their tag-only/global or single-user-relation shapes are reported as
-/// response-equivalent no-ops, not imported database rows.
+/// and per-user setup records, and `access` is ignored only on per-user setup
+/// records. Other persisted properties remain unsupported. Their tag-only/
+/// global or single-user-relation shapes are reported as response-equivalent
+/// no-ops, not imported database rows.
 pub fn inspect_legacy_wiki_setup_noops(
     snapshot: &LegacyEntityStorageSnapshot,
 ) -> Result<LegacyWikiSetupNoopReport, String> {
@@ -133,14 +135,19 @@ pub fn inspect_legacy_wiki_setup_noops(
         }
         let properties = snapshot.properties.get(storage_id);
         if properties.is_some_and(|properties| {
-            properties
-                .keys()
-                .any(|property| property.as_str() != "enablePublicPages")
+            properties.keys().any(|property| match property.as_str() {
+                "enablePublicPages" => false,
+                "access" => !is_user_setup,
+                _ => true,
+            })
         }) {
             return Err(invalid_setup(*storage_id, "properties"));
         }
         if properties.is_some_and(|properties| properties.contains_key("enablePublicPages")) {
             report.ignored_enable_public_pages_properties += 1;
+        }
+        if is_user_setup && properties.is_some_and(|properties| properties.contains_key("access")) {
+            report.ignored_access_properties += 1;
         }
         if snapshot
             .history

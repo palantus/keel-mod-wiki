@@ -104,7 +104,7 @@ async fn import_source(source: &str) -> Result<(), Box<dyn Error>> {
         println!("source_file={} records={}", file.file_name, file.records);
     }
     println!(
-        "legacy Wiki import: candidates={} legacy_marker_tags_ignored={} empty_user_tag_markers_ignored={} imported={} unchanged={} revisions_imported={} revisions_unchanged={} images_imported={} images_unchanged={} image_payload_bytes_verified={} page_image_links_imported={} page_image_links_unchanged={} revision_image_links_imported={} revision_image_links_unchanged={} empty_wikisetup_noop={} empty_mywikisetup_noop={} enable_public_pages_properties_ignored={}",
+        "legacy Wiki import: candidates={} legacy_marker_tags_ignored={} empty_user_tag_markers_ignored={} imported={} unchanged={} revisions_imported={} revisions_unchanged={} images_imported={} images_unchanged={} image_payload_bytes_verified={} page_image_links_imported={} page_image_links_unchanged={} revision_image_links_imported={} revision_image_links_unchanged={} empty_wikisetup_noop={} empty_mywikisetup_noop={} enable_public_pages_properties_ignored={} user_setup_access_properties_ignored={}",
         candidate_records,
         legacy_marker_tags_ignored,
         empty_user_tag_markers_ignored,
@@ -121,7 +121,8 @@ async fn import_source(source: &str) -> Result<(), Box<dyn Error>> {
         report.revision_image_links_unchanged,
         setup_noops.global_setup_records,
         setup_noops.user_setup_records,
-        setup_noops.ignored_enable_public_pages_properties
+        setup_noops.ignored_enable_public_pages_properties,
+        setup_noops.ignored_access_properties
     );
     println!(
         "supported Wiki page and revision ACL modes and targets were imported; empty setup records were counted as response-equivalent no-ops but their storage/relations were not copied; legacy Wiki share entities/links, non-Wiki Files objects, other source entities, relationships, and unsupported histories remain unmigrated"
