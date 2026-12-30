@@ -394,6 +394,80 @@ fn uses_revision_author_as_owner_when_owner_relation_is_missing() {
 }
 
 #[test]
+fn ignores_text_property_on_wiki_revision() {
+    let mut snapshot = document_snapshot();
+    snapshot.tags.insert(
+        30,
+        BTreeSet::from(["wiki".to_owned(), "revision".to_owned()]),
+    );
+    snapshot.properties.insert(
+        30,
+        BTreeMap::from([
+            (
+                "acl".to_owned(),
+                Bson::String("r:private;w:private".to_owned()),
+            ),
+            (
+                "created".to_owned(),
+                Bson::String("2024-01-03T00:00:00.000".to_owned()),
+            ),
+            ("id".to_owned(), Bson::String("private-doc".to_owned())),
+            ("text".to_owned(), Bson::Int32(42)),
+        ]),
+    );
+    snapshot.relations.insert(LegacyEntityStorageRelation {
+        source_id: 1,
+        target_id: 30,
+        relation: "revision".to_owned(),
+    });
+    snapshot.relations.insert(LegacyEntityStorageRelation {
+        source_id: 30,
+        target_id: 10,
+        relation: "owner".to_owned(),
+    });
+    snapshot.relations.insert(LegacyEntityStorageRelation {
+        source_id: 30,
+        target_id: 11,
+        relation: "author".to_owned(),
+    });
+
+    let pages = extract_legacy_wiki_pages(&snapshot)
+        .expect("the legacy text property on a Wiki revision is ignored");
+
+    assert_eq!(pages.len(), 1);
+    assert_eq!(pages[0].revisions.len(), 1);
+
+    snapshot
+        .properties
+        .get_mut(&30)
+        .expect("revision properties")
+        .insert(
+            "zz-unapproved".to_owned(),
+            Bson::String("unread".to_owned()),
+        );
+    let error = extract_legacy_wiki_pages(&snapshot)
+        .expect_err("unapproved revision properties must remain rejected");
+    assert!(error.contains("storage ID 30"));
+    assert!(error.contains("zz-unapproved"));
+}
+
+#[test]
+fn rejects_text_property_on_wiki_page() {
+    let mut snapshot = document_snapshot();
+    snapshot
+        .properties
+        .get_mut(&1)
+        .expect("page properties")
+        .insert("text".to_owned(), Bson::Int32(42));
+
+    let error = extract_legacy_wiki_pages(&snapshot)
+        .expect_err("the text exception is limited to Wiki revisions");
+
+    assert!(error.contains("storage ID 1"));
+    assert!(error.contains("text"));
+}
+
+#[test]
 fn extracts_page_image_relations_as_legacy_image_hashes() {
     let mut snapshot = document_snapshot();
     snapshot

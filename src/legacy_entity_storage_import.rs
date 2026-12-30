@@ -601,6 +601,7 @@ fn extract_legacy_wiki_revision(
     let is_mixed_passec_revision = tags.contains("passec-entry");
     if let Some(property) = properties.keys().find(|property| {
         !ALLOWED_PROPERTIES.contains(&property.as_str())
+            && property.as_str() != "text"
             && !(is_mixed_passec_revision && matches!(property.as_str(), "content" | "timestamp"))
     }) {
         return Err(invalid(revision_storage_id, property));
