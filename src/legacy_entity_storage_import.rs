@@ -22,7 +22,11 @@ pub use db::{
     validate_legacy_wiki_pages, validate_legacy_wiki_pages_with_images,
 };
 
-const ALLOWED_PROPERTIES: &[&str] = &["acl", "body", "created", "html", "id", "modified", "title"];
+// Legacy permission selectors were normalized into `acl`; the old `access`
+// request/property value is not part of the migrated page or revision state.
+const ALLOWED_PROPERTIES: &[&str] = &[
+    "access", "acl", "body", "created", "html", "id", "modified", "title",
+];
 const DEFAULT_WIKI_ACL: &str = "r:shared;w:shared";
 
 #[derive(Clone, PartialEq, Eq)]

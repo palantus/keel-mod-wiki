@@ -30,7 +30,7 @@ fn acl_rule(right: &str, mode: AccessMode) -> ObjectAclRule {
 }
 
 #[test]
-fn extracts_private_user_documents_and_preserves_body_and_user_tags() {
+fn extracts_private_user_documents_and_ignores_legacy_access() {
     let mut snapshot = LegacyEntityStorageSnapshot::default();
     snapshot.tags.insert(
         1,
@@ -47,6 +47,7 @@ fn extracts_private_user_documents_and_preserves_body_and_user_tags() {
                 "acl".to_owned(),
                 Bson::String("r:private;w:private".to_owned()),
             ),
+            ("access".to_owned(), Bson::Int32(1)),
             (
                 "body".to_owned(),
                 Bson::String("A **formatted** paragraph".to_owned()),
@@ -299,8 +300,8 @@ fn extraction_error_diagnostics_include_storage_id_and_redact_source_values() {
                 Bson::String("r:users:source-acl-target-marker".to_owned()),
             ),
             (
-                "access".to_owned(),
-                Bson::String("source-access-marker".to_owned()),
+                "unexpected".to_owned(),
+                Bson::String("source-unknown-property-marker".to_owned()),
             ),
             (
                 "created".to_owned(),
@@ -318,10 +319,10 @@ fn extraction_error_diagnostics_include_storage_id_and_redact_source_values() {
     );
     let error = extract_legacy_wiki_pages(&snapshot).unwrap_err();
     assert!(error.contains("987654321"));
-    assert!(error.contains("invalid access"));
+    assert!(error.contains("invalid unexpected"));
     for source_value in [
         "source-acl-target-marker",
-        "source-access-marker",
+        "source-unknown-property-marker",
         "source-time-marker",
         "source-page-id-marker",
         "source-title-marker",

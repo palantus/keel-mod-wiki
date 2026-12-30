@@ -83,6 +83,7 @@ fn extracts_page_revisions_as_history_instead_of_duplicate_pages() {
                 "acl".to_owned(),
                 Bson::String("r:private;w:private".to_owned()),
             ),
+            ("access".to_owned(), Bson::String("private".to_owned())),
             ("body".to_owned(), Bson::String("previous body".to_owned())),
             (
                 "created".to_owned(),
