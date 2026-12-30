@@ -262,11 +262,14 @@ pub fn extract_legacy_wiki_pages(
             }
         }
 
-        if snapshot
-            .relations
-            .iter()
-            .any(|relation| relation.target_id == *storage_id)
-        {
+        if snapshot.relations.iter().any(|relation| {
+            relation.target_id == *storage_id
+                && !(relation.relation == "log"
+                    && snapshot
+                        .tags
+                        .get(&relation.source_id)
+                        .is_some_and(|tags| tags.contains("backupjob")))
+        }) {
             return Err(invalid(*storage_id, "relation"));
         }
         let mut linked_image_hashes = BTreeSet::new();
@@ -279,6 +282,11 @@ pub fn extract_legacy_wiki_pages(
         {
             match relation.relation.as_str() {
                 "owner" | "author" => {}
+                "job"
+                    if snapshot
+                        .tags
+                        .get(&relation.target_id)
+                        .is_some_and(|tags| tags.contains("backupjob")) => {}
                 "image" => {
                     if relation.target_id == *storage_id
                         || !snapshot
@@ -653,6 +661,11 @@ fn extract_legacy_wiki_revision(
                     && snapshot.tags.get(&relation.source_id).is_some_and(|tags| {
                         tags.contains("backupjob") || tags.contains("passec-entry")
                     }))
+                && !(relation.relation == "log"
+                    && snapshot
+                        .tags
+                        .get(&relation.source_id)
+                        .is_some_and(|tags| tags.contains("backupjob")))
         })
     {
         return Err(invalid(revision_storage_id, "relation"));
@@ -666,6 +679,11 @@ fn extract_legacy_wiki_revision(
     {
         match relation.relation.as_str() {
             "owner" | "author" => {}
+            "job"
+                if snapshot
+                    .tags
+                    .get(&relation.target_id)
+                    .is_some_and(|tags| tags.contains("backupjob")) => {}
             "image" => {
                 if relation.target_id == revision_storage_id
                     || !snapshot

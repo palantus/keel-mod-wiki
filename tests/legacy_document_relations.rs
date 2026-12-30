@@ -70,6 +70,65 @@ fn rejects_unmapped_relations_pointing_to_a_user_document() {
 }
 
 #[test]
+fn ignores_backup_job_relations_attached_to_a_wiki_page() {
+    let mut snapshot = document_snapshot();
+    snapshot
+        .tags
+        .insert(20, BTreeSet::from(["backupjob".to_owned()]));
+    snapshot
+        .tags
+        .insert(21, BTreeSet::from(["backupjob".to_owned()]));
+    snapshot.relations.insert(LegacyEntityStorageRelation {
+        source_id: 1,
+        target_id: 20,
+        relation: "job".to_owned(),
+    });
+    snapshot.relations.insert(LegacyEntityStorageRelation {
+        source_id: 21,
+        target_id: 1,
+        relation: "log".to_owned(),
+    });
+
+    let pages = extract_legacy_wiki_pages(&snapshot)
+        .expect("each directed Wiki/Backup job edge may be ignored independently");
+
+    assert_eq!(pages.len(), 1);
+    assert_eq!(pages[0].id, "private-doc");
+}
+
+#[test]
+fn rejects_backup_job_relation_names_with_unrelated_endpoints_on_wiki_pages() {
+    let mut snapshot = document_snapshot();
+    snapshot
+        .tags
+        .insert(20, BTreeSet::from(["list".to_owned()]));
+    snapshot.relations.insert(LegacyEntityStorageRelation {
+        source_id: 1,
+        target_id: 20,
+        relation: "job".to_owned(),
+    });
+
+    let error = extract_legacy_wiki_pages(&snapshot)
+        .expect_err("job edges may be ignored only when they target a Backup job");
+    assert!(error.contains("storage ID 1"));
+    assert!(error.contains("relation"));
+
+    snapshot.relations.clear();
+    snapshot
+        .tags
+        .insert(21, BTreeSet::from(["list".to_owned()]));
+    snapshot.relations.insert(LegacyEntityStorageRelation {
+        source_id: 21,
+        target_id: 1,
+        relation: "log".to_owned(),
+    });
+    let error = extract_legacy_wiki_pages(&snapshot)
+        .expect_err("log edges may be ignored only when they come from a Backup job");
+    assert!(error.contains("storage ID 1"));
+    assert!(error.contains("relation"));
+}
+
+#[test]
 fn extracts_page_revisions_as_history_and_defaults_missing_authors() {
     let mut snapshot = document_snapshot();
     snapshot.tags.insert(

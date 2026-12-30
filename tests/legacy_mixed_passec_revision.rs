@@ -111,29 +111,76 @@ fn rejects_log_relation_from_unapproved_source_tag_on_mixed_revision() {
 }
 
 #[test]
-fn rejects_backupjob_log_relation_on_non_mixed_wiki_revision() {
+fn ignores_backup_job_edges_on_non_mixed_wiki_revision() {
     let mut snapshot = mixed_snapshot();
-    snapshot
-        .properties
-        .get_mut(&30)
-        .expect("revision properties")
-        .remove("content");
     snapshot
         .tags
         .get_mut(&30)
         .expect("revision tags")
         .remove("passec-entry");
     snapshot
+        .properties
+        .get_mut(&30)
+        .expect("revision properties")
+        .remove("content");
+    snapshot.relations.remove(&LegacyEntityStorageRelation {
+        source_id: 40,
+        target_id: 30,
+        relation: "entry".to_owned(),
+    });
+    snapshot
         .tags
         .insert(50, BTreeSet::from(["backupjob".to_owned()]));
+    snapshot
+        .tags
+        .insert(51, BTreeSet::from(["backupjob".to_owned()]));
     snapshot.relations.insert(LegacyEntityStorageRelation {
-        source_id: 50,
+        source_id: 30,
+        target_id: 50,
+        relation: "job".to_owned(),
+    });
+    snapshot.relations.insert(LegacyEntityStorageRelation {
+        source_id: 51,
         target_id: 30,
         relation: "log".to_owned(),
     });
 
+    let pages = extract_legacy_wiki_pages(&snapshot)
+        .expect("Wiki revisions may ignore the two Backup job edges");
+
+    assert_eq!(pages.len(), 1);
+    assert_eq!(pages[0].revisions.len(), 1);
+}
+
+#[test]
+fn rejects_job_relation_to_unrelated_target_on_wiki_revision() {
+    let mut snapshot = mixed_snapshot();
+    snapshot
+        .tags
+        .get_mut(&30)
+        .expect("revision tags")
+        .remove("passec-entry");
+    snapshot
+        .properties
+        .get_mut(&30)
+        .expect("revision properties")
+        .remove("content");
+    snapshot.relations.remove(&LegacyEntityStorageRelation {
+        source_id: 40,
+        target_id: 30,
+        relation: "entry".to_owned(),
+    });
+    snapshot
+        .tags
+        .insert(50, BTreeSet::from(["list".to_owned()]));
+    snapshot.relations.insert(LegacyEntityStorageRelation {
+        source_id: 30,
+        target_id: 50,
+        relation: "job".to_owned(),
+    });
+
     let error = extract_legacy_wiki_pages(&snapshot)
-        .expect_err("non-mixed Wiki revisions must keep inbound log links fail-closed");
+        .expect_err("job edges may be ignored only when their target is a Backup job");
 
     assert!(error.contains("storage ID 30"));
     assert!(error.contains("relation"));
