@@ -599,9 +599,11 @@ fn extract_legacy_wiki_revision(
         return Err(invalid(revision_storage_id, "tag"));
     }
     let is_mixed_passec_revision = tags.contains("passec-entry");
+    let has_legacy_logentry_text = properties.contains_key("text");
     if let Some(property) = properties.keys().find(|property| {
         !ALLOWED_PROPERTIES.contains(&property.as_str())
             && property.as_str() != "text"
+            && !(has_legacy_logentry_text && property.as_str() == "timestamp")
             && !(is_mixed_passec_revision && matches!(property.as_str(), "content" | "timestamp"))
     }) {
         return Err(invalid(revision_storage_id, property));

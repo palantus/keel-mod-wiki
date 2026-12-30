@@ -452,6 +452,65 @@ fn ignores_text_property_on_wiki_revision() {
 }
 
 #[test]
+fn ignores_timestamp_only_when_text_is_present_on_wiki_revision() {
+    let mut snapshot = document_snapshot();
+    snapshot.tags.insert(
+        30,
+        BTreeSet::from(["wiki".to_owned(), "revision".to_owned()]),
+    );
+    snapshot.properties.insert(
+        30,
+        BTreeMap::from([
+            (
+                "acl".to_owned(),
+                Bson::String("r:private;w:private".to_owned()),
+            ),
+            (
+                "created".to_owned(),
+                Bson::String("2024-01-03T00:00:00.000".to_owned()),
+            ),
+            ("id".to_owned(), Bson::String("private-doc".to_owned())),
+            ("text".to_owned(), Bson::Int32(42)),
+            ("timestamp".to_owned(), Bson::Int32(42)),
+        ]),
+    );
+    snapshot.relations.insert(LegacyEntityStorageRelation {
+        source_id: 1,
+        target_id: 30,
+        relation: "revision".to_owned(),
+    });
+    snapshot.relations.insert(LegacyEntityStorageRelation {
+        source_id: 30,
+        target_id: 10,
+        relation: "owner".to_owned(),
+    });
+    snapshot.relations.insert(LegacyEntityStorageRelation {
+        source_id: 30,
+        target_id: 11,
+        relation: "author".to_owned(),
+    });
+
+    let pages = extract_legacy_wiki_pages(&snapshot)
+        .expect("timestamp is ignored with the owner-approved text property");
+
+    assert_eq!(pages.len(), 1);
+    assert_eq!(pages[0].revisions.len(), 1);
+
+    snapshot
+        .properties
+        .get_mut(&30)
+        .expect("revision properties")
+        .insert(
+            "zz-unapproved".to_owned(),
+            Bson::String("unread".to_owned()),
+        );
+    let error = extract_legacy_wiki_pages(&snapshot)
+        .expect_err("unapproved revision properties must remain rejected");
+    assert!(error.contains("storage ID 30"));
+    assert!(error.contains("zz-unapproved"));
+}
+
+#[test]
 fn rejects_text_property_on_wiki_page() {
     let mut snapshot = document_snapshot();
     snapshot
@@ -465,6 +524,67 @@ fn rejects_text_property_on_wiki_page() {
 
     assert!(error.contains("storage ID 1"));
     assert!(error.contains("text"));
+}
+
+#[test]
+fn rejects_timestamp_property_on_wiki_page() {
+    let mut snapshot = document_snapshot();
+    snapshot
+        .properties
+        .get_mut(&1)
+        .expect("page properties")
+        .insert("timestamp".to_owned(), Bson::Int32(42));
+
+    let error = extract_legacy_wiki_pages(&snapshot)
+        .expect_err("the timestamp exception is limited to Wiki revisions");
+
+    assert!(error.contains("storage ID 1"));
+    assert!(error.contains("timestamp"));
+}
+
+#[test]
+fn rejects_timestamp_property_on_wiki_revision_without_text() {
+    let mut snapshot = document_snapshot();
+    snapshot.tags.insert(
+        30,
+        BTreeSet::from(["wiki".to_owned(), "revision".to_owned()]),
+    );
+    snapshot.properties.insert(
+        30,
+        BTreeMap::from([
+            (
+                "acl".to_owned(),
+                Bson::String("r:private;w:private".to_owned()),
+            ),
+            (
+                "created".to_owned(),
+                Bson::String("2024-01-03T00:00:00.000".to_owned()),
+            ),
+            ("id".to_owned(), Bson::String("private-doc".to_owned())),
+            ("timestamp".to_owned(), Bson::Int32(42)),
+        ]),
+    );
+    snapshot.relations.insert(LegacyEntityStorageRelation {
+        source_id: 1,
+        target_id: 30,
+        relation: "revision".to_owned(),
+    });
+    snapshot.relations.insert(LegacyEntityStorageRelation {
+        source_id: 30,
+        target_id: 10,
+        relation: "owner".to_owned(),
+    });
+    snapshot.relations.insert(LegacyEntityStorageRelation {
+        source_id: 30,
+        target_id: 11,
+        relation: "author".to_owned(),
+    });
+
+    let error = extract_legacy_wiki_pages(&snapshot)
+        .expect_err("timestamp is ignored only alongside the approved text property");
+
+    assert!(error.contains("storage ID 30"));
+    assert!(error.contains("timestamp"));
 }
 
 #[test]
