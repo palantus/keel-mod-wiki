@@ -90,7 +90,7 @@ fn rejects_user_setup_records_without_their_user_relation() {
 }
 
 #[test]
-fn rejects_enable_public_pages_on_user_setup_records() {
+fn ignores_enable_public_pages_on_user_setup_records() {
     let mut snapshot = LegacyEntityStorageSnapshot::default();
     snapshot
         .tags
@@ -110,8 +110,39 @@ fn rejects_enable_public_pages_on_user_setup_records() {
         relation: "user".to_owned(),
     });
 
+    let report = inspect_legacy_wiki_setup_noops(&snapshot)
+        .expect("the unused property is ignored on per-user setup too");
+
+    assert_eq!(report.user_setup_records, 1);
+    assert_eq!(report.ignored_enable_public_pages_properties, 1);
+}
+
+#[test]
+fn rejects_other_properties_on_user_setup_with_enable_public_pages() {
+    let mut snapshot = LegacyEntityStorageSnapshot::default();
+    snapshot
+        .tags
+        .insert(1, BTreeSet::from(["mywikisetup".to_owned()]));
+    snapshot.tags.insert(2, BTreeSet::from(["user".to_owned()]));
+    snapshot.properties.insert(
+        1,
+        BTreeMap::from([
+            ("enablePublicPages".to_owned(), Bson::Int32(42)),
+            ("title".to_owned(), Bson::String("Hidden state".to_owned())),
+        ]),
+    );
+    snapshot.properties.insert(
+        2,
+        BTreeMap::from([("id".to_owned(), Bson::String("reader".to_owned()))]),
+    );
+    snapshot.relations.insert(LegacyEntityStorageRelation {
+        source_id: 1,
+        target_id: 2,
+        relation: "user".to_owned(),
+    });
+
     let error = inspect_legacy_wiki_setup_noops(&snapshot)
-        .expect_err("the property exception is limited to global Wiki setup");
+        .expect_err("other per-user setup properties remain unsupported");
 
     assert!(error.contains("storage ID 1"));
     assert!(error.contains("properties"));

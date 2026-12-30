@@ -112,10 +112,10 @@ pub struct LegacyWikiSetupNoopReport {
 /// Count only Wiki setup records whose state has no API-visible payload.
 ///
 /// The legacy setup models serialize to empty objects and ignore PATCH bodies.
-/// The global setup's unused `enablePublicPages` property is ignored and
-/// counted; other persisted properties remain unsupported. Their tag-only/
-/// global or single-user-relation shapes are reported as response-equivalent
-/// no-ops, not imported database rows.
+/// The unused `enablePublicPages` property is ignored and counted on global
+/// and per-user setup records; other persisted properties remain unsupported.
+/// Their tag-only/global or single-user-relation shapes are reported as
+/// response-equivalent no-ops, not imported database rows.
 pub fn inspect_legacy_wiki_setup_noops(
     snapshot: &LegacyEntityStorageSnapshot,
 ) -> Result<LegacyWikiSetupNoopReport, String> {
@@ -135,13 +135,11 @@ pub fn inspect_legacy_wiki_setup_noops(
         if properties.is_some_and(|properties| {
             properties
                 .keys()
-                .any(|property| !(is_global_setup && property.as_str() == "enablePublicPages"))
+                .any(|property| property.as_str() != "enablePublicPages")
         }) {
             return Err(invalid_setup(*storage_id, "properties"));
         }
-        if is_global_setup
-            && properties.is_some_and(|properties| properties.contains_key("enablePublicPages"))
-        {
+        if properties.is_some_and(|properties| properties.contains_key("enablePublicPages")) {
             report.ignored_enable_public_pages_properties += 1;
         }
         if snapshot
