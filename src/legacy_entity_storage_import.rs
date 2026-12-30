@@ -282,6 +282,7 @@ pub fn extract_legacy_wiki_pages(
         {
             match relation.relation.as_str() {
                 "owner" | "author" => {}
+                "log" => {}
                 "job"
                     if snapshot
                         .tags
@@ -679,6 +680,7 @@ fn extract_legacy_wiki_revision(
     {
         match relation.relation.as_str() {
             "owner" | "author" => {}
+            "log" => {}
             "job"
                 if snapshot
                     .tags

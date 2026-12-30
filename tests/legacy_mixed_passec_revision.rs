@@ -153,6 +153,40 @@ fn ignores_backup_job_edges_on_non_mixed_wiki_revision() {
 }
 
 #[test]
+fn ignores_outgoing_log_relation_on_a_wiki_revision() {
+    let mut snapshot = mixed_snapshot();
+    snapshot
+        .tags
+        .get_mut(&30)
+        .expect("revision tags")
+        .remove("passec-entry");
+    snapshot
+        .properties
+        .get_mut(&30)
+        .expect("revision properties")
+        .remove("content");
+    snapshot.relations.remove(&LegacyEntityStorageRelation {
+        source_id: 40,
+        target_id: 30,
+        relation: "entry".to_owned(),
+    });
+    snapshot
+        .tags
+        .insert(60, BTreeSet::from(["list".to_owned()]));
+    snapshot.relations.insert(LegacyEntityStorageRelation {
+        source_id: 30,
+        target_id: 60,
+        relation: "log".to_owned(),
+    });
+
+    let pages = extract_legacy_wiki_pages(&snapshot)
+        .expect("outgoing Wiki revision log relations are ignored");
+
+    assert_eq!(pages.len(), 1);
+    assert_eq!(pages[0].revisions.len(), 1);
+}
+
+#[test]
 fn rejects_job_relation_to_unrelated_target_on_wiki_revision() {
     let mut snapshot = mixed_snapshot();
     snapshot

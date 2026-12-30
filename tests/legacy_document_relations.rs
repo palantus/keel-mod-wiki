@@ -97,6 +97,25 @@ fn ignores_backup_job_relations_attached_to_a_wiki_page() {
 }
 
 #[test]
+fn ignores_outgoing_log_relation_on_a_wiki_page() {
+    let mut snapshot = document_snapshot();
+    snapshot
+        .tags
+        .insert(20, BTreeSet::from(["list".to_owned()]));
+    snapshot.relations.insert(LegacyEntityStorageRelation {
+        source_id: 1,
+        target_id: 20,
+        relation: "log".to_owned(),
+    });
+
+    let pages =
+        extract_legacy_wiki_pages(&snapshot).expect("outgoing Wiki page log relations are ignored");
+
+    assert_eq!(pages.len(), 1);
+    assert_eq!(pages[0].id, "private-doc");
+}
+
+#[test]
 fn rejects_backup_job_relation_names_with_unrelated_endpoints_on_wiki_pages() {
     let mut snapshot = document_snapshot();
     snapshot
