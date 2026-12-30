@@ -12,7 +12,9 @@ use super::{
     rewrite_legacy_wiki_image_references,
 };
 use crate::api::image_file_refs;
-use keel_mod_files::{FileRef, LegacyFileSnapshot, LegacyFilesImportSnapshot, import_legacy_files};
+use keel_mod_files::{
+    FileRef, FilesProvider, LegacyFileSnapshot, LegacyFilesImportSnapshot, import_legacy_files,
+};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct LegacyWikiDocumentImportReport {
@@ -215,6 +217,9 @@ pub async fn import_legacy_wiki_image_files(
         &snapshot,
     )
     .await?;
+    let files = FilesProvider::with_pool(pool.clone());
+    let imported_file_refs = report.file_refs.values().cloned().collect::<Vec<_>>();
+    files.mark_files_internal(&imported_file_refs).await?;
     let file_refs = images
         .iter()
         .map(|image| {

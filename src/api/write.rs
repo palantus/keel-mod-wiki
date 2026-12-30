@@ -175,6 +175,10 @@ async fn attach_image(
         .create_file_metadata(&user.id, &name, &mime_type)
         .await
         .map_err(file_upload_error)?;
+    if let Err(error) = files.mark_file_internal(&file_ref).await {
+        discard_unlinked_file(&files, &file_ref).await;
+        return Err(file_upload_error(error));
+    }
     if let Err(error) = files
         .replace_content(
             &file_ref,
