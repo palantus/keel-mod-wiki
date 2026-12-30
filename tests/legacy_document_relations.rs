@@ -99,10 +99,6 @@ fn extracts_page_revisions_as_history_instead_of_duplicate_pages() {
                 "modified".to_owned(),
                 Bson::String("2024-01-02T00:00:00.000".to_owned()),
             ),
-            (
-                "title".to_owned(),
-                Bson::String("Previous title".to_owned()),
-            ),
         ]),
     );
     snapshot.relations.insert(LegacyEntityStorageRelation {
@@ -153,7 +149,7 @@ fn extracts_page_revisions_as_history_instead_of_duplicate_pages() {
     assert_eq!(documents.len(), 1);
     assert_eq!(documents[0].id, "private-doc");
     assert_eq!(documents[0].revisions.len(), 2);
-    assert_eq!(documents[0].revisions[0].title, "Previous title");
+    assert_eq!(documents[0].revisions[0].title, "private-doc");
     assert!(
         documents[0]
             .revisions
@@ -374,4 +370,19 @@ fn imports_wiki_page_with_missing_body_as_empty() {
         .expect("a missing Wiki page body should map to an empty body");
     assert_eq!(pages.len(), 1);
     assert!(pages[0].body.is_empty());
+}
+
+#[test]
+fn imports_wiki_page_with_missing_title_as_its_id() {
+    let mut snapshot = document_snapshot();
+    snapshot
+        .properties
+        .get_mut(&1)
+        .expect("document properties exist")
+        .remove("title");
+
+    let pages = extract_legacy_wiki_pages(&snapshot)
+        .expect("a missing Wiki page title should default to its ID");
+    assert_eq!(pages.len(), 1);
+    assert_eq!(pages[0].title, "private-doc");
 }

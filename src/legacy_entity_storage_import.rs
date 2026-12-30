@@ -372,7 +372,7 @@ pub fn extract_legacy_wiki_pages(
         }
         documents.push(LegacyWikiDocumentSnapshot {
             id: id.to_owned(),
-            title: string_property(snapshot, *storage_id, "title")?.to_owned(),
+            title: title_property_or_id(snapshot, *storage_id, id)?,
             body,
             tags,
             linked_image_hashes: linked_image_hashes.into_iter().collect(),
@@ -700,7 +700,7 @@ fn extract_legacy_wiki_revision(
     user_tags.sort();
     Ok((
         LegacyWikiRevisionSnapshot {
-            title: string_property(snapshot, revision_storage_id, "title")?.to_owned(),
+            title: title_property_or_id(snapshot, revision_storage_id, page_id)?,
             body: body_property(snapshot, revision_storage_id)?.to_owned(),
             tags: user_tags,
             author_id,
@@ -857,6 +857,22 @@ fn body_property(snapshot: &LegacyEntityStorageSnapshot, storage_id: u64) -> Res
         Some(Bson::String(body)) => Ok(body),
         None => Ok(""),
         Some(_) => Err(invalid(storage_id, "body")),
+    }
+}
+
+fn title_property_or_id(
+    snapshot: &LegacyEntityStorageSnapshot,
+    storage_id: u64,
+    id: &str,
+) -> Result<String, String> {
+    match snapshot
+        .properties
+        .get(&storage_id)
+        .and_then(|properties| properties.get("title"))
+    {
+        Some(Bson::String(title)) => Ok(title.clone()),
+        None => Ok(id.to_owned()),
+        Some(_) => Err(invalid(storage_id, "title")),
     }
 }
 
