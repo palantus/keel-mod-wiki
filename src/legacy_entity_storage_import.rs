@@ -358,7 +358,7 @@ pub fn extract_legacy_wiki_pages(
             handled_revision_ids.insert(revision_storage_id);
         }
         revisions.sort_by(|left, right| left.modified.cmp(&right.modified));
-        let body = string_property(snapshot, *storage_id, "body")?.to_owned();
+        let body = body_property(snapshot, *storage_id)?.to_owned();
         if legacy_image_references(&body)
             .iter()
             .any(|hash| !linked_image_hashes.contains(*hash))
@@ -701,7 +701,7 @@ fn extract_legacy_wiki_revision(
     Ok((
         LegacyWikiRevisionSnapshot {
             title: string_property(snapshot, revision_storage_id, "title")?.to_owned(),
-            body: string_property(snapshot, revision_storage_id, "body")?.to_owned(),
+            body: body_property(snapshot, revision_storage_id)?.to_owned(),
             tags: user_tags,
             author_id,
             acl_rules,
@@ -846,6 +846,18 @@ fn string_property<'a>(
         .and_then(|properties| properties.get(property))
         .and_then(Bson::as_str)
         .ok_or_else(|| invalid(storage_id, property))
+}
+
+fn body_property(snapshot: &LegacyEntityStorageSnapshot, storage_id: u64) -> Result<&str, String> {
+    match snapshot
+        .properties
+        .get(&storage_id)
+        .and_then(|properties| properties.get("body"))
+    {
+        Some(Bson::String(body)) => Ok(body),
+        None => Ok(""),
+        Some(_) => Err(invalid(storage_id, "body")),
+    }
 }
 
 fn invalid(storage_id: u64, field: &str) -> String {

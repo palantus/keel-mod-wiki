@@ -10,7 +10,7 @@ The module registers separate open, authenticated, read, edit, and setup routes 
 
 ## Legacy migration
 
-The legacy Wiki importer preserves revisions linked directly from a page. It ignores revision-to-revision links only when both endpoints are `wiki` + `revision` entities with exactly one matching page-parent relation for the same Wiki page ID. Other incoming or outgoing relation shapes remain validation errors. The legacy runtime does not expose revision children in revision responses and removes them when storing a revision; regression tests cover this narrow omission and reject revision links from non-revision sources. On Wiki pages and revisions, the `legacy` source marker and exact empty user-tag marker `user-` are ignored and counted as migration metadata, not imported as user-facing tags. Other non-user tags remain validation errors.
+The legacy Wiki importer preserves revisions linked directly from a page. It ignores revision-to-revision links only when both endpoints are `wiki` + `revision` entities with exactly one matching page-parent relation for the same Wiki page ID. Other incoming or outgoing relation shapes remain validation errors. The legacy runtime does not expose revision children in revision responses and removes them when storing a revision; regression tests cover this narrow omission and reject revision links from non-revision sources. On Wiki pages and revisions, the `legacy` source marker and exact empty user-tag marker `user-` are ignored and counted as migration metadata, not imported as user-facing tags. A missing `body` property maps to an empty string; non-string body values remain validation errors. Other non-user tags remain validation errors.
 
 ## Development and tests
 

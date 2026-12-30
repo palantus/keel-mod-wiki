@@ -90,7 +90,6 @@ fn extracts_page_revisions_as_history_instead_of_duplicate_pages() {
                 Bson::String("r:private;w:private".to_owned()),
             ),
             ("access".to_owned(), Bson::String("private".to_owned())),
-            ("body".to_owned(), Bson::String("previous body".to_owned())),
             (
                 "created".to_owned(),
                 Bson::String("2024-01-01T00:00:00.000".to_owned()),
@@ -155,7 +154,12 @@ fn extracts_page_revisions_as_history_instead_of_duplicate_pages() {
     assert_eq!(documents[0].id, "private-doc");
     assert_eq!(documents[0].revisions.len(), 2);
     assert_eq!(documents[0].revisions[0].title, "Previous title");
-    assert_eq!(documents[0].revisions[0].body, "previous body");
+    assert!(
+        documents[0]
+            .revisions
+            .iter()
+            .all(|revision| revision.body.is_empty())
+    );
     assert_eq!(documents[0].revisions[0].tags, ["revision"]);
 }
 
@@ -355,4 +359,19 @@ fn ignores_legacy_marker_tag_on_wiki_pages() {
         .expect_err("unrecognized non-user tags must remain fail-closed");
     assert!(error.contains("storage ID 1"));
     assert!(error.contains("tag"));
+}
+
+#[test]
+fn imports_wiki_page_with_missing_body_as_empty() {
+    let mut snapshot = document_snapshot();
+    snapshot
+        .properties
+        .get_mut(&1)
+        .expect("document properties exist")
+        .remove("body");
+
+    let pages = extract_legacy_wiki_pages(&snapshot)
+        .expect("a missing Wiki page body should map to an empty body");
+    assert_eq!(pages.len(), 1);
+    assert!(pages[0].body.is_empty());
 }
