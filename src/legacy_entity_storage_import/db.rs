@@ -231,7 +231,10 @@ pub async fn import_legacy_wiki_image_files(
                 .get(&image.storage_id)
                 .cloned()
                 .map(|file_ref| (image.hash.clone(), file_ref))
-                .ok_or(keel_mod_files::LegacyFilesImportError::InvalidSnapshot)
+                .ok_or(keel_mod_files::LegacyFilesImportError::InvalidSnapshot {
+                    storage_id: Some(image.storage_id),
+                    cause: "wiki_image_file_ref_missing",
+                })
         })
         .collect::<Result<BTreeMap<_, _>, _>>()?;
     Ok(LegacyWikiImageImportReport {
