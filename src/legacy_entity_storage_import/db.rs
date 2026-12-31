@@ -208,6 +208,8 @@ pub async fn import_legacy_wiki_image_files(
         unsupported_property_count: 0,
         unsupported_relation_count: 0,
         unsupported_items: Vec::new(),
+        ignored_counts: Default::default(),
+        ignored_items: Vec::new(),
     };
     let image_source_key = format!("{source_key}-wiki-images");
     let report = import_legacy_files(
