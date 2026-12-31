@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use sqlx::Row;
 
 use super::{api_error, id_to_title, normalize_page_id, unavailable};
+use crate::tags::canonicalize_user_tag;
 
 #[cfg(test)]
 mod image_reference_tests {
@@ -58,6 +59,43 @@ mod image_reference_tests {
             .collect::<String>();
 
         assert!(image_file_refs(&body).is_err());
+    }
+}
+
+#[cfg(test)]
+mod tag_normalization_tests {
+    use super::parse_tags;
+    use serde_json::json;
+
+    #[test]
+    fn accepts_unicode_letters_and_normalizes_case_and_composition() {
+        let value = json!(["Æble", "År", "ØL", "gra\u{30a}"]);
+
+        let tags = parse_tags(Some(&value)).expect("Danish tags should be accepted");
+
+        assert_eq!(
+            tags,
+            Some(vec![
+                "user-gr\u{00e5}".into(),
+                "user-\u{00e5}r".into(),
+                "user-\u{00e6}ble".into(),
+                "user-\u{00f8}l".into(),
+            ])
+        );
+    }
+
+    #[test]
+    fn rejects_non_alphanumeric_punctuation_in_unicode_tags() {
+        let value = json!(["fødsels-dag!"]);
+
+        assert!(parse_tags(Some(&value)).is_err());
+    }
+
+    #[test]
+    fn rejects_non_danish_unicode_letters() {
+        let value = json!(["café"]);
+
+        assert!(parse_tags(Some(&value)).is_err());
     }
 }
 
@@ -784,17 +822,12 @@ fn parse_tags(value: Option<&Value>) -> Result<Option<Vec<String>>, Response> {
     }
     let mut tags = Vec::new();
     for value in values {
-        let tag = value.trim().to_lowercase();
-        if tag.is_empty() {
+        let value = value.trim();
+        if value.is_empty() {
             continue;
         }
-        if tag.len() > 100
-            || !tag
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        {
-            return Err(api_error(StatusCode::BAD_REQUEST, "Invalid Wiki tag"));
-        }
+        let tag = canonicalize_user_tag(value)
+            .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "Invalid Wiki tag"))?;
         let tag = if tag.starts_with("user-") {
             tag
         } else {
@@ -884,15 +917,8 @@ async fn update_tag(
     add: bool,
 ) -> Result<Json<Value>, Response> {
     let id = normalize_page_id(&path_id);
-    let tag = path_tag.trim().to_lowercase();
-    if tag.is_empty()
-        || tag.len() > 100
-        || !tag
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-    {
-        return Err(api_error(StatusCode::BAD_REQUEST, "Invalid Wiki tag"));
-    }
+    let tag = canonicalize_user_tag(path_tag.trim())
+        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "Invalid Wiki tag"))?;
     let tag = if tag.starts_with("user-") {
         tag
     } else {

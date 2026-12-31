@@ -14,6 +14,8 @@ The legacy Wiki importer preserves revisions linked directly from a page. It ign
 
 The Wiki setup importer ignores and counts the legacy `enablePublicPages` property on global `wikisetup` and per-user `mywikisetup` records, plus `access` only on per-user `mywikisetup` records. Both setup models return `{}` and do not read these settings in their response path. Other properties on either setup shape remain validation errors. Setup diagnostics include the source storage ID without exposing property values.
 
+Wiki user tags accept lowercase ASCII letters/numbers, Danish `å`, `æ`, and `ø`, plus the existing hyphen and underscore separators. Inputs are lowercased and normalized to NFC, so uppercase Danish forms and decomposed `a` + ring normalize consistently; other non-ASCII letters and punctuation remain invalid. Legacy tag extraction applies the same rule and stores canonical tags. Files has no ASCII-only tag validator: its API/storage preserve user tag text, so no Files change was needed.
+
 ## Development and tests
 
 Run from this package directory:

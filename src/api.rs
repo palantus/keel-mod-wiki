@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use crate::tags::normalize_search_text;
 use axum::{
     Extension, Json, Router,
     extract::{DefaultBodyLimit, Path, Query, State},
@@ -717,23 +718,24 @@ fn matches_search_filter(filter: &str, title: &str, body: &str, tags: &[String])
     let terms = filter.split_whitespace().collect::<Vec<_>>();
     !terms.is_empty()
         && terms.into_iter().all(|term| {
+            let term = normalize_search_text(term);
             if term == "*" {
                 return true;
             }
             if let Some(tag) = term.strip_prefix("tag:") {
                 return !tag.is_empty()
-                    && tags
-                        .iter()
-                        .any(|candidate| candidate.eq_ignore_ascii_case(&format!("user-{tag}")));
+                    && tags.iter().any(|candidate| {
+                        normalize_search_text(candidate) == format!("user-{tag}")
+                    });
             }
             if term.starts_with("permission:") || term.starts_with("role:") {
                 return true;
             }
-            title.to_lowercase().contains(term)
-                || body.to_lowercase().contains(term)
+            title.to_lowercase().contains(&term)
+                || body.to_lowercase().contains(&term)
                 || tags.iter().any(|tag| {
-                    tag.eq_ignore_ascii_case(&format!("user-{term}"))
-                        || tag.to_lowercase().contains(term)
+                    let tag = normalize_search_text(tag);
+                    tag == format!("user-{term}") || tag.contains(&term)
                 })
         })
 }
@@ -885,5 +887,26 @@ mod markdown_rendering_tests {
         assert!(!html.contains("<a "));
         assert!(html.contains("ftp://example.org"));
         assert!(html.contains("dict://example.org"));
+    }
+}
+
+#[cfg(test)]
+mod tag_search_tests {
+    use super::matches_search_filter;
+
+    #[test]
+    fn matches_unicode_tags_across_case_and_normalization_forms() {
+        assert!(matches_search_filter(
+            "tag:gra\u{30a}",
+            "",
+            "",
+            &["user-gr\u{00e5}".to_owned()],
+        ));
+        assert!(matches_search_filter(
+            "tag:ÆBLE",
+            "",
+            "",
+            &["user-æble".to_owned()],
+        ));
     }
 }

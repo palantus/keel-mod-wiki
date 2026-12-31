@@ -48,6 +48,22 @@ fn validates_legacy_documents_without_database_access() {
 }
 
 #[test]
+fn validates_danish_unicode_user_tags() {
+    let mut page = document();
+    page.tags = vec!["fødselsdag-æøå".to_owned()];
+
+    assert!(validate_legacy_wiki_pages(&[page]).is_ok());
+}
+
+#[test]
+fn rejects_non_danish_unicode_user_tags() {
+    let mut page = document();
+    page.tags = vec!["café".to_owned()];
+
+    assert!(validate_legacy_wiki_pages(&[page]).is_err());
+}
+
+#[test]
 fn debug_output_redacts_source_values_identifiers_and_acl_targets() {
     let mut page = document();
     page.id = "source-page-id-marker".to_owned();

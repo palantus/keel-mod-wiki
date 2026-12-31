@@ -36,8 +36,10 @@ fn extracts_private_user_documents_and_ignores_legacy_access() {
         1,
         BTreeSet::from([
             "wiki".to_owned(),
+            "user-Æble".to_owned(),
             "user-doc".to_owned(),
             "user-guide".to_owned(),
+            "user-gra\u{30a}".to_owned(),
         ]),
     );
     snapshot.properties.insert(
@@ -89,7 +91,12 @@ fn extracts_private_user_documents_and_ignores_legacy_access() {
             id: "legacy-doc".to_owned(),
             title: "Legacy doc".to_owned(),
             body: "A **formatted** paragraph".to_owned(),
-            tags: vec!["doc".to_owned(), "guide".to_owned()],
+            tags: vec![
+                "doc".to_owned(),
+                "grå".to_owned(),
+                "guide".to_owned(),
+                "æble".to_owned()
+            ],
             linked_image_hashes: Vec::new(),
             linked_image_storage_ids: Vec::new(),
             revisions: Vec::new(),

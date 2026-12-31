@@ -851,10 +851,7 @@ fn prepare_documents<'a>(
         for tag in &document.tags {
             if tag.is_empty()
                 || tag.len() > 100
-                || tag != &tag.to_ascii_lowercase()
-                || !tag
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+                || crate::tags::canonicalize_user_tag(tag).as_deref() != Some(tag.as_str())
                 || !unique_tags.insert(tag.as_str())
             {
                 return Err(invalid(index, "tags"));
@@ -892,10 +889,7 @@ fn prepare_documents<'a>(
             for tag in &revision.tags {
                 if tag.is_empty()
                     || tag.len() > 100
-                    || tag != &tag.to_ascii_lowercase()
-                    || !tag
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+                    || crate::tags::canonicalize_user_tag(tag).as_deref() != Some(tag.as_str())
                     || !revision_tags.insert(tag.as_str())
                 {
                     return Err(invalid(index, "revision tags"));

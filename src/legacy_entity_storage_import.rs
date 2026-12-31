@@ -3,6 +3,7 @@ use std::{
     fmt,
 };
 
+use crate::tags::canonicalize_user_tag;
 use bson::Bson;
 use keel_core::{
     AccessMode, LegacyEntityStorageRelation, LegacyEntityStorageSnapshot, ObjectAclRule,
@@ -274,7 +275,7 @@ pub fn extract_legacy_wiki_pages(
             let Some(tag) = source_tag.strip_prefix("user-") else {
                 return Err(invalid(*storage_id, "tag"));
             };
-            if tag.is_empty() {
+            if canonicalize_user_tag(tag).is_none() {
                 return Err(invalid(*storage_id, "tag"));
             }
         }
@@ -362,8 +363,8 @@ pub fn extract_legacy_wiki_pages(
         let mut tags = source_tags
             .iter()
             .filter_map(|tag| tag.strip_prefix("user-").filter(|tag| !tag.is_empty()))
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
+            .map(|tag| canonicalize_user_tag(tag).ok_or_else(|| invalid(*storage_id, "tag")))
+            .collect::<Result<Vec<_>, _>>()?;
         tags.sort();
         let created = string_property(snapshot, *storage_id, "created")?.to_owned();
         let modified = match properties.get("modified") {
@@ -645,9 +646,10 @@ fn extract_legacy_wiki_revision(
             return Err(invalid(revision_storage_id, "tag"));
         };
         if tag.is_empty() {
-            return Err(invalid(revision_storage_id, "tag"));
+            continue;
         }
-        user_tags.push(tag.to_owned());
+        user_tags
+            .push(canonicalize_user_tag(tag).ok_or_else(|| invalid(revision_storage_id, "tag"))?);
     }
 
     let incoming = snapshot

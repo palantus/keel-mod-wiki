@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 mod acl;
 mod api;
 mod legacy_entity_storage_import;
+mod tags;
 
 pub use legacy_entity_storage_import::{
     LegacyWikiAclDefaultImportError, LegacyWikiAclDefaultImportReport,
