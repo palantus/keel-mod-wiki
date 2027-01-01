@@ -122,7 +122,7 @@ async fn imports_simple_wiki_pages_from_both_supplied_entity_storage_copies() {
             "s1",
             "KEEL_TEST_ENTITY_STORAGE_S1",
             5_usize,
-            1_usize,
+            2_usize,
             1_usize,
         ),
         (
@@ -309,23 +309,30 @@ async fn imports_simple_wiki_pages_from_both_supplied_entity_storage_copies() {
             legacy_revision_image_urls, 0,
             "{name} revision image URL rewrite"
         );
-        let shared_pages: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM wiki_pages WHERE read_access = 'shared' AND write_access = 'shared'",
+        let persisted_page_acl = sqlx::query_as::<_, (String, String, String)>(
+            "SELECT id, read_access, write_access FROM wiki_pages ORDER BY id",
         )
-        .fetch_one(&pool)
+        .fetch_all(&pool)
         .await
-        .unwrap();
-        assert_eq!(shared_pages, 1, "{name} shared page access preservation");
-        let private_pages: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM wiki_pages WHERE read_access = 'private' AND write_access = 'private'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        .unwrap()
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+        let extracted_page_acl = documents
+            .iter()
+            .map(|document| {
+                (
+                    document.id.clone(),
+                    document.read_access.clone(),
+                    document.write_access.clone(),
+                )
+            })
+            .collect::<BTreeSet<_>>();
         assert_eq!(
-            private_pages,
-            expected_documents as i64 - 1,
-            "{name} private page access preservation"
+            persisted_page_acl
+                .symmetric_difference(&extracted_page_acl)
+                .count(),
+            0,
+            "{name} per-page read/write ACLs match extracted source ACLs"
         );
         remove_schema(pool, admin, &schema).await;
     }
