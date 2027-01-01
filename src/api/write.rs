@@ -2,11 +2,11 @@ use axum::{
     Extension, Json, Router,
     body::Body,
     extract::{DefaultBodyLimit, FromRequest, Multipart, Path, Request, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::Response,
     routing::{delete, patch, post},
 };
-use keel_core::{AppState, AuthenticatedUser, FILE_SHARE_KEY_HEADER};
+use keel_core::{AppState, AuthenticatedUser, FILE_SHARE_KEY_HEADER, ResourceBudgetRuntime};
 use keel_mod_files::{FileRef, FilesProvider};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -101,6 +101,7 @@ mod tag_normalization_tests {
 
 const MAX_PAGE_BODY_BYTES: usize = 1_000_000;
 const MAX_IMAGE_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
+pub(crate) const MAX_IMAGE_UPLOAD_BODY_BYTES: usize = MAX_IMAGE_UPLOAD_BYTES + 64 * 1024;
 const MAX_PAGE_IMAGES: usize = 100;
 const IMAGE_REFERENCE_LOCK_SQL: &str =
     "SELECT pg_advisory_xact_lock(hashtext('keel.wiki.image_references'))";
@@ -119,11 +120,21 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/wiki/{id}/revisions", delete(clear_revisions))
         .route("/wiki/{id}/revisions/", delete(clear_revisions))
         .layer(DefaultBodyLimit::max(MAX_PAGE_BODY_BYTES + 16 * 1024))
-        .merge(
-            Router::new()
-                .route("/wiki/{id}/attach-image", post(attach_image))
-                .layer(DefaultBodyLimit::max(MAX_IMAGE_UPLOAD_BYTES + 64 * 1024)),
+}
+
+pub(super) fn image_upload_routes() -> Router<AppState> {
+    Router::new().route("/wiki/{id}/attach-image", post(attach_image))
+}
+
+fn wiki_multipart_error(error: axum::extract::multipart::MultipartError) -> Response {
+    if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        api_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Wiki image exceeds the upload limit",
         )
+    } else {
+        api_error(StatusCode::BAD_REQUEST, "Invalid Wiki image upload")
+    }
 }
 
 #[derive(Deserialize)]
@@ -139,6 +150,7 @@ async fn attach_image(
     State(state): State<AppState>,
     Extension(user): Extension<AuthenticatedUser>,
     Extension(files): Extension<FilesProvider>,
+    Extension(budgets): Extension<ResourceBudgetRuntime>,
     Path(path_id): Path<String>,
     headers: HeaderMap,
     request: Request,
@@ -154,16 +166,22 @@ async fn attach_image(
         return Err(api_error(StatusCode::BAD_REQUEST, "Invalid Wiki page id"));
     }
     authorize_existing_page_write(&state, &user, &id, &headers).await?;
+    let Some(_upload_permit) = budgets.try_acquire_upload() else {
+        let mut response = api_error(StatusCode::SERVICE_UNAVAILABLE, "Upload capacity reached");
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        return Err(response);
+    };
+    let (parts, body) = request.into_parts();
+    let request = Request::from_parts(parts, budgets.limit_upload_body(body));
     let mut multipart = Multipart::from_request(request, &state)
         .await
         .map_err(|_| api_error(StatusCode::BAD_REQUEST, "Invalid Wiki image upload"))?;
 
     let mut uploaded = None;
     loop {
-        let field = multipart
-            .next_field()
-            .await
-            .map_err(|_| api_error(StatusCode::BAD_REQUEST, "Invalid Wiki image upload"))?;
+        let field = multipart.next_field().await.map_err(wiki_multipart_error)?;
         let Some(field) = field else { break };
         let Some(raw_name) = field.file_name().map(str::to_owned) else {
             continue;
@@ -182,10 +200,7 @@ async fn attach_image(
             .unwrap_or_default()
             .trim()
             .to_owned();
-        let content = field
-            .bytes()
-            .await
-            .map_err(|_| api_error(StatusCode::BAD_REQUEST, "Invalid Wiki image upload"))?;
+        let content = field.bytes().await.map_err(wiki_multipart_error)?;
         if content.len() > MAX_IMAGE_UPLOAD_BYTES {
             return Err(api_error(
                 StatusCode::PAYLOAD_TOO_LARGE,

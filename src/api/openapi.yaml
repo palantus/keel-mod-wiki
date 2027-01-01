@@ -133,7 +133,7 @@ paths:
   /wiki/{id}/attach-image:
     post:
       operationId: wikiAttachImage
-      description: Requires wiki.edit and page write ACL (or X-File-Share-Key). A missing page is created for the signed-in uploader with their Wiki defaults. Upload one multipart image file, limited to 10 MiB. The response hash is the opaque Files file reference used by /wiki/image/{hash}.
+      description: Requires wiki.edit and page write ACL (or X-File-Share-Key). A missing page is created for the signed-in uploader with their Wiki defaults. Upload one multipart image file, limited to 10 MiB; the raw multipart request is capped at 10 MiB plus 64 KiB for framing overhead. The response hash is the opaque Files file reference used by /wiki/image/{hash}.
       parameters:
         - {name: id, in: path, required: true, schema: {type: string}}
         - {name: X-File-Share-Key, in: header, required: false, schema: {type: string}}
@@ -159,7 +159,7 @@ paths:
         '400': {description: Invalid page ID or upload body, no file was provided, or the Files provider rejected the image metadata.}
         '403': {description: Caller is signed out or lacks page write access.}
         '404': {description: Page was removed during upload.}
-        '413': {description: Upload exceeds 10 MiB or the user's Files quota.}
+        '413': {description: Image or multipart request exceeds its configured limit, or the user's Files quota is exceeded.}
         '415': {description: Uploaded file is not an image.}
         '503': {description: Wiki or Files service unavailable.}
   /wiki/{id}/revisions:

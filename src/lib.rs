@@ -39,7 +39,12 @@ pub fn module_definition_with_files_provider(files: FilesProvider) -> ModuleDefi
         .with_authenticated_routes(api::authenticated_routes(files.clone()))
         .requires_module("files")
         .with_permission_routes("wiki.read", api::read_routes())
-        .with_permission_routes("wiki.edit", api::write_routes(files))
+        .with_permission_routes("wiki.edit", api::write_routes(files.clone()))
+        .with_large_body_permission_routes(
+            "wiki.edit",
+            api::large_body_write_routes(files),
+            api::MAX_IMAGE_UPLOAD_BODY_BYTES,
+        )
         .with_permission_routes("wiki.setup", api::setup_routes())
         .with_data_type(
             DataTypeDefinition::new("wiki", "Wiki page", "wiki", "id", "title")

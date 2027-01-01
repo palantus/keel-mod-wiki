@@ -61,6 +61,12 @@ pub(crate) fn write_routes(files: FilesProvider) -> Router<AppState> {
         .layer(Extension(files))
 }
 
+pub(crate) fn large_body_write_routes(files: FilesProvider) -> Router<AppState> {
+    write::image_upload_routes().layer(Extension(files))
+}
+
+pub(crate) const MAX_IMAGE_UPLOAD_BODY_BYTES: usize = write::MAX_IMAGE_UPLOAD_BODY_BYTES;
+
 pub(crate) fn setup_routes() -> Router<AppState> {
     setup::admin_routes()
 }
