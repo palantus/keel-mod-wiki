@@ -18,7 +18,7 @@ Wiki user tags accept lowercase ASCII letters/numbers, Danish `å`, `æ`, and `�
 
 ## Configuration variables
 
-Wiki has no module-specific resource-budget environment variable yet. The planned shared upload controls are `KEEL_UPLOAD_MAX_IN_FLIGHT=16`, `KEEL_UPLOAD_IDLE_TIMEOUT_SECS=30`, and `KEEL_UPLOAD_MAX_DURATION_SECS=1800` (30 minutes), with shared HTTP defaults `KEEL_HTTP_MAX_IN_FLIGHT=256` and `KEEL_HTTP_REQUEST_TIMEOUT_SECS=30`. They are documentation-only and are not currently enforced. Keep the existing 10 MiB Wiki image-upload limit; the shared buffered-body cap must not accidentally reduce it. See the co-located Keel checkout's `docs/RESOURCE-BUDGETS.md` for all defaults and scope rules.
+Wiki image uploads share Core's `KEEL_UPLOAD_MAX_IN_FLIGHT=16`, `KEEL_UPLOAD_IDLE_TIMEOUT_SECS=30`, and `KEEL_UPLOAD_MAX_DURATION_SECS=1800` controls. The multipart body is capped at the existing 10 MiB image limit plus bounded multipart overhead, and the large-body setting cannot raise that module cap. The default HTTP concurrency and ordinary buffered-body limits are `KEEL_HTTP_MAX_IN_FLIGHT=256` and `KEEL_HTTP_BODY_LIMIT_BYTES=2097152`. These controls are per process; full defaults and remaining production verification are in the co-located Keel checkout's `docs/RESOURCE-BUDGETS.md`.
 
 ## Development and tests
 
