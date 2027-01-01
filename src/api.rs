@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use crate::tags::normalize_search_text;
 use axum::{
     Extension, Json, Router,
-    extract::{DefaultBodyLimit, Path, Query, State},
+    extract::{Path, Query, State},
     http::{
         HeaderMap, HeaderValue, StatusCode,
         header::{
@@ -12,7 +12,7 @@ use axum::{
         },
     },
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::get,
 };
 use keel_core::{AppState, AuthenticatedUser, FILE_SHARE_KEY_HEADER};
 use keel_mod_files::{FileRef, FilesProvider};
@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use sqlx::Row;
 
 mod acl;
+mod generate_id;
 mod markdown;
 mod setup;
 mod write;
@@ -41,10 +42,7 @@ type PageRevisionValues = (
 );
 
 pub(crate) fn open_routes() -> Router<AppState> {
-    Router::new()
-        .route("/wiki/generate-id", post(generate_id))
-        .route("/wiki/generate-id/", post(generate_id))
-        .layer(DefaultBodyLimit::max(16 * 1024))
+    generate_id::routes()
 }
 
 /// Routes that need an authenticated profile for domain ACL checks, but are
@@ -162,52 +160,6 @@ async fn get_image(
         HeaderValue::from_static("sandbox; default-src 'none'; script-src 'none'"),
     );
     Ok(response)
-}
-
-#[derive(Deserialize)]
-struct GenerateIdRequest {
-    id: String,
-    #[serde(rename = "ensureNew")]
-    ensure_new: Option<bool>,
-}
-
-async fn generate_id(
-    State(state): State<AppState>,
-    Json(request): Json<GenerateIdRequest>,
-) -> Response {
-    let original = normalize_page_id(&request.id);
-    if original.is_empty() {
-        return api_error(StatusCode::BAD_REQUEST, "Id not provided");
-    }
-    let mut id = original.clone();
-    if request.ensure_new == Some(true) {
-        let mut suffix = 1u64;
-        loop {
-            match sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM wiki_pages WHERE id = $1)",
-            )
-            .bind(&id)
-            .fetch_one(&state.pool)
-            .await
-            {
-                Ok(false) => break,
-                Ok(true) => {
-                    id = format!("{original}-{suffix}");
-                    suffix = suffix.saturating_add(1);
-                    if suffix == u64::MAX {
-                        return api_error(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "Wiki service unavailable",
-                        );
-                    }
-                }
-                Err(_) => {
-                    return api_error(StatusCode::SERVICE_UNAVAILABLE, "Wiki service unavailable");
-                }
-            }
-        }
-    }
-    Json(id).into_response()
 }
 
 async fn list_pages(

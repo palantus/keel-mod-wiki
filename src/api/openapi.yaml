@@ -2,7 +2,7 @@ paths:
   /wiki/generate-id:
     post:
       operationId: wikiGenerateId
-      description: Open to unauthenticated callers; normalizes id and optionally appends a numeric suffix to make it unused.
+      description: Open to unauthenticated callers; normalizes id and optionally appends a numeric suffix (at most 100 suffix candidates) to make it unused. Limited to 30 requests per minute per connected TCP peer IP and 8 concurrent requests per process; deployments behind a shared reverse proxy should also rate-limit at the trusted edge.
       requestBody:
         required: true
         content:
@@ -20,7 +20,8 @@ paths:
             application/json:
               schema: {type: string}
         '400': {description: Normalized ID is empty.}
-        '503': {description: Wiki service unavailable.}
+        '429': {description: Public ID-generation rate or concurrency limit exceeded; Retry-After is set.}
+        '503': {description: Wiki service unavailable or no unused ID was found within the 100 suffix-candidate limit.}
   /wiki:
     get:
       operationId: wikiListPages
@@ -320,6 +321,7 @@ paths:
       responses:
         '200': {$ref: '#/paths/~1wiki~1generate-id/post/responses/200'}
         '400': {$ref: '#/paths/~1wiki~1generate-id/post/responses/400'}
+        '429': {$ref: '#/paths/~1wiki~1generate-id/post/responses/429'}
         '503': {$ref: '#/paths/~1wiki~1generate-id/post/responses/503'}
   /wiki/image/{id}/:
     parameters:
