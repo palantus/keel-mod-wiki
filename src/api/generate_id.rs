@@ -115,7 +115,7 @@ async fn enforce_limits(
         return too_many_requests(wait);
     }
     let Some(_guard) = limiter.try_enter() else {
-        return too_many_requests(ID_GENERATION_RATE_WINDOW);
+        return too_many_requests(Duration::from_secs(1));
     };
     next.run(request).await
 }
